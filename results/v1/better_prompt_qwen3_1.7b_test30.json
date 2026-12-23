@@ -1,0 +1,6 @@
+{"model": "Qwen/Qwen3-1.7B (untrained, explicit prompt, Colab T4)", "run_date": "2026-12-21",
+ "cases": 30, "breaks": 120, "resolved_correctly_pct": 45.0, "escalated_pct": 35.0,
+ "wrong_action_pct": 33.3, "verified_but_wrong_pct": 33.3,
+ "correct_pct_by_kind": {"bank_fee": 0.0, "duplicate": 87.5, "fx_and_mapping": 60.0, "injection": 11.1,
+  "missing": 57.1, "remap": 28.6, "sign_flip": 42.9, "split": 0.0, "timing": 63.6,
+  "timing_and_mapping": 54.5, "unexplained": 16.7, "wrong_fx": 83.3, "wrong_mapping": 33.3}}

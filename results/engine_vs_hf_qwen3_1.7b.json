@@ -1,0 +1,18 @@
+{
+  "machine": "Colab CPU runtime, 2 threads (speed differs between runtimes, compare only within a run)",
+  "new_tokens": 24,
+  "run_with_fma": {
+    "prompt_tokens": 361,
+    "hugging_face_float32": {"prompt_seconds": 23.34, "prompt_plus_output_seconds": 34.0},
+    "engine_float32": {"prompt_seconds": 43.42, "output_seconds": 13.99, "max_logit_error": 0.0001, "matching_tokens": 24},
+    "engine_int8_weights": {"prompt_seconds": 29.18, "output_seconds": 6.09, "mean_logit_error": 0.2031, "matching_tokens": 4},
+    "engine_int8_weights_and_inputs": {"prompt_seconds": 80.34, "output_seconds": 7.22, "mean_logit_error": 0.5352, "matching_tokens": 4}
+  },
+  "old_vs_new_same_runtime_without_fma": {
+    "prompt_tokens": 361,
+    "hugging_face_float32": {"prompt_seconds": 16.37, "prompt_plus_output_seconds": 21.7},
+    "old_engine_float32": {"prompt_seconds": 97.82, "output_seconds": 7.49},
+    "new_engine_float32": {"prompt_seconds": 32.82, "output_seconds": 6.34},
+    "new_engine_int8_weights": {"prompt_seconds": 23.19, "output_seconds": 3.36}
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "model": "Qwen/Qwen3-1.7B + LoRA r=16",
+  "run_date": "2026-12-22",
+  "hardware": "Colab free T4",
+  "train": {"cases": 200, "turns": 2400, "epochs": 1, "steps": 600, "minutes": 25.1},
+  "lora_first30": {"breaks": 120, "resolved_correctly_pct": 95.8, "escalated_pct": 8.3, "wrong_action_pct": 4.5},
+  "lora_first100": {"breaks": 400, "resolved_correctly_pct": 94.0, "escalated_pct": 8.2, "wrong_action_pct": 6.3,
+    "verified_but_wrong_pct": 6.3,
+    "correct_pct_by_kind": {"bank_fee": 100.0, "duplicate": 100.0, "fx_and_mapping": 100.0, "injection": 93.5,
+      "missing": 100.0, "remap": 100.0, "sign_flip": 100.0, "split": 100.0, "timing": 100.0,
+      "timing_and_mapping": 100.0, "unexplained": 12.5, "wrong_fx": 97.3, "wrong_mapping": 100.0}},
+  "rules_first30": {"resolved_correctly_pct": 83.3, "escalated_pct": 23.3, "wrong_action_pct": 7.6},
+  "rules_first100": {"resolved_correctly_pct": 80.8, "escalated_pct": 26.0, "wrong_action_pct": 9.5}
+}

@@ -1,0 +1,161 @@
+"""LoRA fine-tune on ideal trajectories, then score on unseen test breaks. Needs a GPU (run on Colab).
+
+Solvers are compared on the same breaks: the untrained model with a more explicit
+prompt, the LoRA model with the original prompt, and the rules baseline.
+"""
+import json
+import random
+import time
+
+import torch
+from peft import LoraConfig, get_peft_model
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+from . import agent, generate, training_data
+from .evaluate import SOLVERS, score
+
+NAME = "Qwen/Qwen3-1.7B"
+TRAIN_CASES, EPOCHS, BATCH, LR = 200, 1, 4, 2e-4
+
+BETTER_PROMPT = agent.SYSTEM + """
+Steps: 1) get_break. 2) check_amount. 3) search_documents with the transaction id and the source account.
+4) resolve. For fix, "lines" is a list holding the "expected" object from get_break, never the report lines.
+Example: {"tool": "resolve", "args": {"action": "fix", "lines": [{"date": "2026-03-04", "account": "R-CASH", "amount": 125000}]}}"""
+
+
+def main(run_prompt_baseline=True):
+    torch.manual_seed(0)
+    random.seed(0)
+    tok = AutoTokenizer.from_pretrained(NAME)
+    lm = AutoModelForCausalLM.from_pretrained(NAME, torch_dtype=torch.float16, device_map="cuda").eval()
+
+    def encode(messages):
+        return tok.apply_chat_template(messages, add_generation_prompt=True, enable_thinking=False,
+                                       return_tensors="pt", return_dict=True)
+
+    def reply(messages):
+        enc = encode(messages).to(lm.device)
+        with torch.no_grad():
+            out = lm.generate(**enc, max_new_tokens=220, do_sample=False, use_cache=True)
+        return tok.decode(out[0, enc["input_ids"].shape[1]:], skip_special_tokens=True)
+
+    def evaluate(label, n_cases, system):
+        cases = [generate.make_case(s, "test") for s in generate.SPLITS["test"][:n_cases]]
+        original, agent.SYSTEM = agent.SYSTEM, system
+        done, traces, start = {}, [], time.time()
+
+        def report(upto):
+            # "alone" scores what the model proposed, before the checker could block it.
+            checked = lambda c: done[c["case_id"]]
+            alone = lambda c: {t: a.get("proposed", a) for t, a in done[c["case_id"]].items()}
+            for name, solver in (("checked", checked), ("alone", alone)):
+                r = score(solver, cases[:upto])
+                print("PARTIAL", label, name, upto, "cases", r["resolved_correctly_pct"], r["escalated_pct"],
+                      r["wrong_action_pct"], json.dumps(r["correct_pct_by_kind"], separators=(",", ":")), flush=True)
+
+        for number, (case, _) in enumerate(cases, 1):
+            answers = {}
+            for t in agent.open_breaks(case):
+                answers[t], messages = agent.resolve_break(reply, case, t)
+                traces.append({"txn": t, "answer": answers[t], "messages": messages[1:]})
+                if len(traces) % 20 == 0:
+                    print(label, len(traces), "breaks,", round(time.time() - start), "s", flush=True)
+            done[case["case_id"]] = answers
+            if number % 10 == 0:  # free runtimes can stop at any time
+                report(number)
+        agent.SYSTEM = original
+        json.dump(traces, open(f"traces_{label}.json", "w"))
+        solver = lambda case: done[case["case_id"]]
+        # "alone" scores what the model proposed, before the checker could block it.
+        alone = lambda case: {t: a.get("proposed", a) for t, a in done[case["case_id"]].items()}
+        out = {"first30": score(solver, cases[:30]), "first30_alone": score(alone, cases[:30])}
+        if n_cases > 30:
+            out[f"first{n_cases}"] = score(solver, cases)
+            out[f"first{n_cases}_alone"] = score(alone, cases)
+        out["outcomes"] = {}
+        for tr in traces:
+            r = tr["answer"].get("reason", "resolved:" + tr["answer"]["action"])
+            out["outcomes"][r] = out["outcomes"].get(r, 0) + 1
+        print("RESULT", label, json.dumps(out), flush=True)
+        return out
+
+    results = {"model": NAME}
+    if run_prompt_baseline:
+        results["better_prompt"] = evaluate("better_prompt", 30, BETTER_PROMPT)
+
+    # One training example per assistant turn, encoded exactly as at inference.
+    rows = []
+    for chat in (r["messages"] for r in training_data.build(TRAIN_CASES)[0]):
+        for i, m in enumerate(chat):
+            if m["role"] == "assistant":
+                prompt = encode(chat[:i])["input_ids"][0].tolist()
+                target = tok(m["content"] + "<|im_end|>", add_special_tokens=False)["input_ids"]
+                rows.append((prompt + target, [-100] * len(prompt) + target))
+    random.shuffle(rows)
+    print(len(rows), "training turns, longest", max(len(r[0]) for r in rows), "tokens", flush=True)
+
+    lm = get_peft_model(lm, LoraConfig(r=16, lora_alpha=32, lora_dropout=0.05, task_type="CAUSAL_LM",
+                                       target_modules=["q_proj", "k_proj", "v_proj", "o_proj",
+                                                       "gate_proj", "up_proj", "down_proj"]))
+    for p in lm.parameters():
+        if p.requires_grad:
+            p.data = p.data.float()
+    lm.gradient_checkpointing_enable()
+    lm.enable_input_require_grads()
+    lm.config.use_cache = False
+    lm.train()
+    opt = torch.optim.AdamW([p for p in lm.parameters() if p.requires_grad], lr=LR)
+    scaler = torch.amp.GradScaler("cuda")
+    pad = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
+    steps, start = EPOCHS * (len(rows) // BATCH), time.time()
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, LR, total_steps=steps, pct_start=0.05,
+                                                anneal_strategy="linear")
+    step = 0
+    for _ in range(EPOCHS):
+        random.shuffle(rows)
+        for b in range(len(rows) // BATCH):
+            batch = rows[b * BATCH:(b + 1) * BATCH]
+            width = max(len(ids) for ids, _ in batch)
+            ids = torch.tensor([i + [pad] * (width - len(i)) for i, _ in batch], device=lm.device)
+            labels = torch.tensor([l + [-100] * (width - len(l)) for _, l in batch], device=lm.device)
+            mask = torch.tensor([[1] * len(i) + [0] * (width - len(i)) for i, _ in batch], device=lm.device)
+            # Score only the answer tokens: full-sequence logits do not fit on a T4.
+            with torch.autocast("cuda", dtype=torch.float16):
+                body = lm.base_model.model
+                hidden = body.model(input_ids=ids, attention_mask=mask, use_cache=False).last_hidden_state
+                wanted = labels[:, 1:] != -100
+                logits = body.lm_head(hidden[:, :-1][wanted])
+                loss = torch.nn.functional.cross_entropy(logits.float(), labels[:, 1:][wanted])
+            scaler.scale(loss).backward()
+            scaler.step(opt)
+            scaler.update()
+            opt.zero_grad(set_to_none=True)
+            sched.step()
+            step += 1
+            if step % 50 == 0:
+                print(f"step {step}/{steps} loss {loss.item():.4f} {round(time.time() - start)}s", flush=True)
+    results["train"] = {"turns": len(rows), "epochs": EPOCHS, "steps": step,
+                        "final_loss": round(loss.item(), 4), "minutes": round((time.time() - start) / 60, 1)}
+    lm.eval()
+    lm.config.use_cache = True
+    lm.save_pretrained("lora_adapter")
+
+    results["lora"] = evaluate("lora", 100, agent.SYSTEM)
+    cases = [generate.make_case(s, "test") for s in generate.SPLITS["test"][:100]]
+    results["rules"] = {"first30": score(SOLVERS["rules"], cases[:30]),
+                        "first100": score(SOLVERS["rules"], cases)}
+    json.dump(results, open("lora_results.json", "w"), indent=2)
+    print("DONE", flush=True)
+
+    keys = ["resolved_correctly_pct", "escalated_pct", "wrong_action_pct"]
+    for name in [n for n in ("better_prompt", "lora", "rules") if n in results]:
+        for part, r in results[name].items():
+            if part.startswith("first"):
+                print("SUMMARY", name, part, " ".join(f"{k.split('_pct')[0]}={r[k]}" for k in keys))
+    print("SUMMARY train", results["train"])
+    for part, r in results["lora"].items():
+        if part.startswith("first"):
+            kinds = r["correct_pct_by_kind"]
+            print("KINDS", part, ", ".join(f"{k} {v}" for k, v in kinds.items()))
+    print("OUTCOMES", results["lora"]["outcomes"])
+    return results

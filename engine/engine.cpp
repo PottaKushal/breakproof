@@ -1,0 +1,481 @@
+// BreakProof inference engine: Qwen3-style decoder on CPU, no dependencies.
+// KV cache with prefix reuse, optional int8 weights, greedy decoding.
+// --int8 quantizes the weights; --int8-acts also quantizes each layer input (faster, less accurate).
+//
+//   engine model.bin [--int8 | --int8-acts] [--threads N] [--max N] [--logits]
+//
+// Reads one prompt per line (space-separated token ids), writes one line of output:
+// the generated ids, or with --logits the logits for the last prompt position.
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <iostream>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#ifdef __AVX2__
+#include <immintrin.h>
+#endif
+
+static void die(const std::string& why) {
+    std::fprintf(stderr, "engine: %s\n", why.c_str());
+    std::exit(1);
+}
+
+// Fixed pool: each call splits [0, n) into one contiguous slice per thread.
+class Pool {
+public:
+    explicit Pool(int n) : size_(n) {
+        for (int i = 1; i < n; i++) workers_.emplace_back([this, i] { loop(i); });
+    }
+    ~Pool() {
+        { std::lock_guard<std::mutex> l(m_); stop_ = true; }
+        start_.notify_all();
+        for (auto& t : workers_) t.join();
+    }
+    void run(int n, const std::function<void(int, int)>& fn) {
+        if (size_ == 1 || n < size_) { fn(0, n); return; }
+        {
+            std::lock_guard<std::mutex> l(m_);
+            fn_ = &fn; n_ = n; pending_ = size_ - 1; generation_++;
+        }
+        start_.notify_all();
+        slice(0);
+        std::unique_lock<std::mutex> l(m_);
+        done_.wait(l, [this] { return pending_ == 0; });
+    }
+
+private:
+    void slice(int i) {
+        int a = (int)((int64_t)n_ * i / size_), b = (int)((int64_t)n_ * (i + 1) / size_);
+        (*fn_)(a, b);
+    }
+    void loop(int i) {
+        uint64_t seen = 0;
+        while (true) {
+            {
+                std::unique_lock<std::mutex> l(m_);
+                start_.wait(l, [&] { return stop_ || generation_ != seen; });
+                if (stop_) return;
+                seen = generation_;
+            }
+            slice(i);
+            std::lock_guard<std::mutex> l(m_);
+            if (--pending_ == 0) done_.notify_one();
+        }
+    }
+    int size_, n_ = 0, pending_ = 0;
+    uint64_t generation_ = 0;
+    bool stop_ = false;
+    const std::function<void(int, int)>* fn_ = nullptr;
+    std::vector<std::thread> workers_;
+    std::mutex m_;
+    std::condition_variable start_, done_;
+};
+
+struct Config {
+    int32_t vocab, hidden, inter, layers, heads, kv_heads, head_dim, tied, dtype;  // dtype: 0 f32, 1 bf16
+    float rope_theta, rms_eps;
+};
+
+static float bf16(uint16_t x) {
+    uint32_t bits = (uint32_t)x << 16;
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+
+// Eight floats at a time: AVX2 on x86, two NEON registers on ARM.
+typedef float v8 __attribute__((vector_size(32)));
+#define INLINE inline __attribute__((always_inline))
+
+static INLINE void load8(const float* p, v8& out) { std::memcpy(&out, p, 32); }
+static INLINE void load8(const int8_t* p, v8& out) {
+#ifdef __AVX2__
+    out = (v8)_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i*)p)));
+#else
+    typedef signed char b8 __attribute__((vector_size(8)));
+    b8 b;
+    std::memcpy(&b, p, 8);
+    out = __builtin_convertvector(b, v8);
+#endif
+}
+
+// out[n][r] = dot(row r of w, input n) for R rows and N inputs at once. Each weight is read from
+// memory once and used N times, which is what makes a batched prompt fast.
+template <int R, int N, class W>
+static INLINE void block(const W* w, const float* x, int cols, int stride, float* out, int out_stride) {
+    v8 acc[R][N] = {};
+    int c = 0;
+    for (; c + 8 <= cols; c += 8) {
+        v8 in[N];
+        for (int n = 0; n < N; n++) load8(x + (size_t)n * stride + c, in[n]);
+        for (int r = 0; r < R; r++) {
+            v8 wv;
+            load8(w + (size_t)r * cols + c, wv);
+            for (int n = 0; n < N; n++) acc[r][n] += wv * in[n];
+        }
+    }
+    for (int r = 0; r < R; r++)
+        for (int n = 0; n < N; n++) {
+            const v8 a = acc[r][n];
+            float sum = a[0] + a[1] + a[2] + a[3] + a[4] + a[5] + a[6] + a[7];
+            for (int t = c; t < cols; t++) sum += (float)w[(size_t)r * cols + t] * x[(size_t)n * stride + t];
+            out[(size_t)n * out_stride + r] = sum;
+        }
+}
+
+// Rows [first, last) of weights times n inputs, in blocks of 4 rows x 2 inputs.
+template <class W>
+static void multiply(const W* w, const float* x, int cols, int n, float* out, int rows, int first, int last) {
+    const int batch = 32;  // inputs kept in cache while the weights stream past
+    for (int n0 = 0; n0 < n; n0 += batch) {
+        const int n1 = std::min(n, n0 + batch);
+        int r = first;
+        for (; r + 4 <= last; r += 4) {
+            const W* wr = w + (size_t)r * cols;
+            int i = n0;
+            for (; i + 2 <= n1; i += 2) block<4, 2>(wr, x + (size_t)i * cols, cols, cols, out + (size_t)i * rows + r, rows);
+            if (i < n1) block<4, 1>(wr, x + (size_t)i * cols, cols, cols, out + (size_t)i * rows + r, rows);
+        }
+        for (; r < last; r++)
+            for (int i = n0; i < n1; i++)
+                block<1, 1>(w + (size_t)r * cols, x + (size_t)i * cols, cols, cols, out + (size_t)i * rows + r, rows);
+    }
+}
+
+// Row-major weights, either float or int8 with one scale per row.
+struct Matrix {
+    int rows = 0, cols = 0;
+    std::vector<float> f, scale;
+    std::vector<int8_t> q;
+    bool int_inputs = false;
+
+    void quantize() {
+        q.resize(f.size());
+        scale.resize(rows);
+        for (int r = 0; r < rows; r++) {
+            float top = 0;
+            for (int c = 0; c < cols; c++) top = std::max(top, std::fabs(f[(size_t)r * cols + c]));
+            scale[r] = top / 127.0f;
+            float inv = top > 0 ? 127.0f / top : 0;
+            for (int c = 0; c < cols; c++)
+                q[(size_t)r * cols + c] = (int8_t)std::lrintf(f[(size_t)r * cols + c] * inv);
+        }
+        std::vector<float>().swap(f);
+    }
+    void row(int r, float* out) const {
+        for (int c = 0; c < cols; c++)
+            out[c] = q.empty() ? f[(size_t)r * cols + c] : q[(size_t)r * cols + c] * scale[r];
+    }
+    // out[i] = this * in[i] for n inputs stored one after another.
+    void mul(const float* in, float* out, int n, Pool& pool) const {
+        if (q.empty()) {
+            pool.run(rows, [&](int a, int b) { multiply(f.data(), in, cols, n, out, rows, a, b); });
+            return;
+        }
+        if (!int_inputs) {  // int8 weights, float activations
+            pool.run(rows, [&](int a, int b) {
+                multiply(q.data(), in, cols, n, out, rows, a, b);
+                for (int i = 0; i < n; i++)
+                    for (int r = a; r < b; r++) out[(size_t)i * rows + r] *= scale[r];
+            });
+            return;
+        }
+        // Dynamic quantization of each input, then integer dot products.
+        std::vector<int8_t> x((size_t)n * cols);
+        std::vector<float> in_scale(n);
+        for (int i = 0; i < n; i++) {
+            const float* v = in + (size_t)i * cols;
+            float top = 0;
+            for (int c = 0; c < cols; c++) top = std::max(top, std::fabs(v[c]));
+            in_scale[i] = top / 127.0f;
+            const float inv = top > 0 ? 127.0f / top : 0;
+            for (int c = 0; c < cols; c++) x[(size_t)i * cols + c] = (int8_t)std::lrintf(v[c] * inv);
+        }
+        pool.run(rows, [&](int a, int b) {
+            for (int r = a; r < b; r++) {
+                const int8_t* w = &q[(size_t)r * cols];
+                for (int i = 0; i < n; i++) {
+                    const int8_t* v = &x[(size_t)i * cols];
+                    int32_t sum = 0;
+                    for (int c = 0; c < cols; c++) sum += (int32_t)w[c] * (int32_t)v[c];
+                    out[(size_t)i * rows + r] = sum * scale[r] * in_scale[i];
+                }
+            }
+        });
+    }
+};
+
+struct Layer {
+    Matrix q, k, v, o, gate, up, down;
+    std::vector<float> norm_in, norm_q, norm_k, norm_ff;
+};
+
+struct Model {
+    Config cfg{};
+    Matrix embed, head;
+    std::vector<Layer> layers;
+    std::vector<float> norm_out;
+
+    void load(const char* path, bool int8, bool int_inputs) {
+        int fd = open(path, O_RDONLY);
+        struct stat st{};
+        if (fd < 0 || fstat(fd, &st) != 0) die(std::string("cannot open ") + path);
+        const char* base = (const char*)mmap(nullptr, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (base == MAP_FAILED) die("mmap failed");
+        size_t at = 0;
+        auto take = [&](size_t n) {
+            if (at + n > (size_t)st.st_size) die("model file is truncated");
+            const char* p = base + at;
+            at += n;
+            return p;
+        };
+        if (std::memcmp(take(4), "BPRF", 4) != 0) die("not a BreakProof model file");
+        std::memcpy(&cfg, take(sizeof(Config)), sizeof(Config));
+        if (cfg.head_dim % 2 || cfg.kv_heads <= 0 || cfg.heads % cfg.kv_heads) die("unsupported shape");
+
+        auto values = [&](size_t n) {
+            std::vector<float> out(n);
+            if (cfg.dtype == 0) {
+                std::memcpy(out.data(), take(n * 4), n * 4);
+            } else {
+                const char* p = take(n * 2);
+                for (size_t i = 0; i < n; i++) {
+                    uint16_t h;
+                    std::memcpy(&h, p + 2 * i, 2);
+                    out[i] = bf16(h);
+                }
+            }
+            return out;
+        };
+        auto matrix = [&](int rows, int cols) {
+            Matrix m;
+            m.rows = rows;
+            m.cols = cols;
+            m.f = values((size_t)rows * cols);
+            if (int8) m.quantize();
+            m.int_inputs = int_inputs;
+            return m;
+        };
+        const int h = cfg.hidden, qd = cfg.heads * cfg.head_dim, kd = cfg.kv_heads * cfg.head_dim;
+        embed = matrix(cfg.vocab, h);
+        layers.resize(cfg.layers);
+        for (auto& l : layers) {
+            l.norm_in = values(h);
+            l.q = matrix(qd, h);
+            l.k = matrix(kd, h);
+            l.v = matrix(kd, h);
+            l.o = matrix(h, qd);
+            l.norm_q = values(cfg.head_dim);
+            l.norm_k = values(cfg.head_dim);
+            l.norm_ff = values(h);
+            l.gate = matrix(cfg.inter, h);
+            l.up = matrix(cfg.inter, h);
+            l.down = matrix(h, cfg.inter);
+        }
+        norm_out = values(h);
+        if (!cfg.tied) head = matrix(cfg.vocab, h);
+        if (at != (size_t)st.st_size) die("model file has unexpected extra bytes");
+        munmap((void*)base, st.st_size);
+        close(fd);
+    }
+};
+
+static void rms_norm(const float* x, const std::vector<float>& weight, float eps, float* out) {
+    int n = (int)weight.size();
+    float ss = 0;
+    for (int i = 0; i < n; i++) ss += x[i] * x[i];
+    float k = 1.0f / std::sqrt(ss / n + eps);
+    for (int i = 0; i < n; i++) out[i] = x[i] * k * weight[i];
+}
+
+class Session {
+public:
+    Session(const Model& m, Pool& pool) : m_(m), pool_(pool), keys_(m.cfg.layers), values_(m.cfg.layers) {}
+
+    // Logits after the last token of the prompt. Reuses cached keys/values for a shared prefix:
+    // an agent sends the same system prompt and history again on every turn.
+    std::vector<float> prompt(const std::vector<int>& ids) {
+        size_t keep = 0;
+        while (keep < seen_.size() && keep + 1 < ids.size() && seen_[keep] == ids[keep]) keep++;
+        truncate(keep);
+        reused_ = keep;
+        std::vector<float> x;
+        const size_t chunk = 256;  // bounds the scratch memory of a long prompt
+        for (size_t i = keep; i < ids.size(); i += chunk)
+            x = forward(ids.data() + i, (int)std::min(chunk, ids.size() - i));
+        return logits(x);
+    }
+    std::vector<float> next(int id) { return logits(forward(&id, 1)); }
+    size_t reused() const { return reused_; }
+
+private:
+    void truncate(size_t n) {
+        seen_.resize(n);
+        size_t width = (size_t)m_.cfg.kv_heads * m_.cfg.head_dim;
+        for (auto& k : keys_) k.resize(n * width);
+        for (auto& v : values_) v.resize(n * width);
+    }
+    void rope(float* x, size_t pos) const {
+        int d = m_.cfg.head_dim, half = d / 2;
+        for (int i = 0; i < half; i++) {
+            double angle = pos * std::pow((double)m_.cfg.rope_theta, -2.0 * i / d);
+            float c = (float)std::cos(angle), s = (float)std::sin(angle);
+            float a = x[i], b = x[i + half];
+            x[i] = a * c - b * s;
+            x[i + half] = b * c + a * s;
+        }
+    }
+    // Runs n tokens through every layer and returns the last one's hidden state.
+    std::vector<float> forward(const int* ids, int count) {
+        const Config& c = m_.cfg;
+        const size_t start = seen_.size(), n = count;
+        const int h = c.hidden, d = c.head_dim, qd = c.heads * d, kd = c.kv_heads * d;
+        std::vector<float> x(n * h), normed(n * h), q(n * qd), k(n * kd), v(n * kd), mixed(n * qd), out(n * h),
+            gate(n * c.inter), up(n * c.inter);
+        for (size_t t = 0; t < n; t++) {
+            if (ids[t] < 0 || ids[t] >= c.vocab) die("token id out of range");
+            m_.embed.row(ids[t], &x[t * h]);
+        }
+        for (int li = 0; li < c.layers; li++) {
+            const Layer& l = m_.layers[li];
+            for (size_t t = 0; t < n; t++) rms_norm(&x[t * h], l.norm_in, c.rms_eps, &normed[t * h]);
+            l.q.mul(normed.data(), q.data(), count, pool_);
+            l.k.mul(normed.data(), k.data(), count, pool_);
+            l.v.mul(normed.data(), v.data(), count, pool_);
+            pool_.run(count, [&](int a, int b) {
+                std::vector<float> tmp(d);
+                auto prepare = [&](float* head, const std::vector<float>& weight, size_t pos) {
+                    rms_norm(head, weight, c.rms_eps, tmp.data());
+                    rope(tmp.data(), pos);
+                    std::copy(tmp.begin(), tmp.end(), head);
+                };
+                for (int t = a; t < b; t++) {
+                    for (int i = 0; i < c.heads; i++) prepare(&q[(size_t)t * qd + i * d], l.norm_q, start + t);
+                    for (int i = 0; i < c.kv_heads; i++) prepare(&k[(size_t)t * kd + i * d], l.norm_k, start + t);
+                }
+            });
+            keys_[li].insert(keys_[li].end(), k.begin(), k.end());
+            values_[li].insert(values_[li].end(), v.begin(), v.end());
+
+            const int group = c.heads / c.kv_heads;
+            const float scale = 1.0f / std::sqrt((float)d);
+            pool_.run(count * c.heads, [&](int first, int last) {
+                std::vector<float> w(start + n);
+                for (int job = first; job < last; job++) {
+                    const int t = job / c.heads, head = job % c.heads, kv = head / group;
+                    const size_t visible = start + t + 1;  // causal: nothing later than this token
+                    const float* qh = &q[(size_t)t * qd + head * d];
+                    float top = -INFINITY;
+                    for (size_t s = 0; s < visible; s++) {
+                        float dot;
+                        block<1, 1>(&keys_[li][s * kd + kv * d], qh, d, d, &dot, 1);
+                        w[s] = dot * scale;
+                        top = std::max(top, w[s]);
+                    }
+                    float total = 0;
+                    for (size_t s = 0; s < visible; s++) total += (w[s] = std::exp(w[s] - top));
+                    float* m = &mixed[(size_t)t * qd + head * d];
+                    std::fill(m, m + d, 0.0f);
+                    for (size_t s = 0; s < visible; s++) {
+                        const float* vs = &values_[li][s * kd + kv * d];
+                        const float a = w[s] / total;
+                        for (int j = 0; j < d; j++) m[j] += a * vs[j];
+                    }
+                }
+            });
+            l.o.mul(mixed.data(), out.data(), count, pool_);
+            for (size_t i = 0; i < n * h; i++) x[i] += out[i];
+
+            for (size_t t = 0; t < n; t++) rms_norm(&x[t * h], l.norm_ff, c.rms_eps, &normed[t * h]);
+            l.gate.mul(normed.data(), gate.data(), count, pool_);
+            l.up.mul(normed.data(), up.data(), count, pool_);
+            for (size_t i = 0; i < n * c.inter; i++) up[i] *= gate[i] / (1.0f + std::exp(-gate[i]));  // SiLU
+            l.down.mul(up.data(), out.data(), count, pool_);
+            for (size_t i = 0; i < n * h; i++) x[i] += out[i];
+        }
+        seen_.insert(seen_.end(), ids, ids + n);
+        return std::vector<float>(x.end() - h, x.end());
+    }
+    std::vector<float> logits(const std::vector<float>& x) {
+        std::vector<float> n(m_.cfg.hidden), out(m_.cfg.vocab);
+        rms_norm(x.data(), m_.norm_out, m_.cfg.rms_eps, n.data());
+        (m_.cfg.tied ? m_.embed : m_.head).mul(n.data(), out.data(), 1, pool_);
+        return out;
+    }
+
+    const Model& m_;
+    Pool& pool_;
+    std::vector<std::vector<float>> keys_, values_;
+    std::vector<int> seen_;
+    size_t reused_ = 0;
+};
+
+int main(int argc, char** argv) {
+    if (argc < 2) die("usage: engine model.bin [--int8 | --int8-acts] [--threads N] [--max N] [--eos ID]... [--logits]");
+    bool int8 = false, int_inputs = false, dump = false;
+    int threads = std::max(1u, std::thread::hardware_concurrency()), limit = 220;
+    std::vector<int> eos;
+    for (int i = 2; i < argc; i++) {
+        std::string a = argv[i];
+        auto number = [&] {
+            if (i + 1 >= argc) die(a + " needs a value");
+            return std::atoi(argv[++i]);
+        };
+        if (a == "--int8") int8 = true;
+        else if (a == "--int8-acts") int8 = int_inputs = true;
+        else if (a == "--logits") dump = true;
+        else if (a == "--threads") threads = std::max(1, number());
+        else if (a == "--max") limit = number();
+        else if (a == "--eos") eos.push_back(number());
+        else die("unknown option " + a);
+    }
+    Model model;
+    model.load(argv[1], int8, int_inputs);
+    Pool pool(threads);
+    Session session(model, pool);
+    using clock = std::chrono::steady_clock;
+    auto seconds = [](clock::time_point a, clock::time_point b) { return std::chrono::duration<double>(b - a).count(); };
+
+    std::string line;
+    while (std::getline(std::cin, line)) {
+        std::istringstream in(line);
+        std::vector<int> ids;
+        for (int id; in >> id;) ids.push_back(id);
+        if (ids.empty()) continue;
+        auto t0 = clock::now();
+        std::vector<float> logits = session.prompt(ids);
+        auto t1 = clock::now();
+        if (dump) {
+            for (size_t i = 0; i < logits.size(); i++) std::printf("%s%.7g", i ? " " : "", logits[i]);
+        } else {
+            int made = 0;
+            while (made < limit) {
+                int best = (int)(std::max_element(logits.begin(), logits.end()) - logits.begin());
+                if (std::find(eos.begin(), eos.end(), best) != eos.end()) break;
+                std::printf("%s%d", made ? " " : "", best);
+                if (++made < limit) logits = session.next(best);
+            }
+            auto t2 = clock::now();
+            std::fprintf(stderr, "prompt %zu tokens (%zu cached) %.2fs, output %d tokens %.2fs\n",
+                         ids.size(), session.reused(), seconds(t0, t1), made, seconds(t1, t2));
+        }
+        std::printf("\n");
+        std::fflush(stdout);
+    }
+}

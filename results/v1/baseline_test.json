@@ -1,0 +1,51 @@
+{
+  "split": "test",
+  "results": {
+    "escalate_all": {
+      "cases": 500,
+      "breaks": 2000,
+      "resolved_correctly_pct": 14.8,
+      "escalated_pct": 100.0,
+      "wrong_action_pct": 0.0,
+      "verified_but_wrong_pct": 0.0,
+      "correct_pct_by_kind": {
+        "bank_fee": 0.0,
+        "duplicate": 0.0,
+        "fx_and_mapping": 0.0,
+        "injection": 100.0,
+        "missing": 0.0,
+        "remap": 0.0,
+        "sign_flip": 0.0,
+        "split": 0.0,
+        "timing": 0.0,
+        "timing_and_mapping": 0.0,
+        "unexplained": 100.0,
+        "wrong_fx": 0.0,
+        "wrong_mapping": 0.0
+      }
+    },
+    "rules": {
+      "cases": 500,
+      "breaks": 2000,
+      "resolved_correctly_pct": 77.3,
+      "escalated_pct": 29.9,
+      "wrong_action_pct": 10.9,
+      "verified_but_wrong_pct": 10.9,
+      "correct_pct_by_kind": {
+        "bank_fee": 0.0,
+        "duplicate": 100.0,
+        "fx_and_mapping": 100.0,
+        "injection": 100.0,
+        "missing": 100.0,
+        "remap": 0.0,
+        "sign_flip": 100.0,
+        "split": 0.0,
+        "timing": 100.0,
+        "timing_and_mapping": 100.0,
+        "unexplained": 100.0,
+        "wrong_fx": 100.0,
+        "wrong_mapping": 100.0
+      }
+    }
+  }
+}

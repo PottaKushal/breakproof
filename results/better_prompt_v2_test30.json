@@ -1,0 +1,2 @@
+{"model": "Qwen/Qwen3-1.7B (untrained, explicit prompt)", "data": "version 2", "cases": 30, "breaks": 120,
+ "resolved_correctly_pct": 32.5, "escalated_pct": 60.0, "wrong_action_pct": 50.0}
