@@ -1,0 +1,15 @@
+{
+ "model": "Qwen/Qwen3-1.7B",
+ "machine": "Colab CPU runtime",
+ "prompt_tokens": 361,
+ "tokens_compared": 24,
+ "note": "Copied from the printed output of engine/verify_hf.py. One prompt. Before = one scale per row (engine.cpp at 61db489), after = one scale per block of 32.",
+ "before": {
+  "int8_weights": {"same_next_token_given_the_same_history": 23, "max_logit_error": 1.1814, "mean_logit_error": 0.2031, "same_tokens_before_first_difference": 4},
+  "int8_weights_and_inputs": {"same_next_token_given_the_same_history": 23, "max_logit_error": 4.004, "mean_logit_error": 0.5352, "same_tokens_before_first_difference": 4}
+ },
+ "after": {
+  "int8_weights": {"same_next_token_given_the_same_history": 23, "max_logit_error": 0.7569, "mean_logit_error": 0.1258, "same_tokens_before_first_difference": 4},
+  "int8_weights_and_inputs": {"same_next_token_given_the_same_history": 23, "max_logit_error": 0.9637, "mean_logit_error": 0.186, "same_tokens_before_first_difference": 4}
+ }
+}
