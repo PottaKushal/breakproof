@@ -41,7 +41,13 @@ def compare(model, ids, new_tokens):
     for mode in ([], ["--int8"], ["--int8-acts"]):
         got = torch.tensor([float(x) for x in engine("model.bin", ids, "--logits", *mode)])
         out = [int(x) for x in engine("model.bin", ids, "--max", str(new_tokens), *mode)]
+        # Greedy output stays different after one different token, so also ask for each next token
+        # given Hugging Face's own tokens so far. The cache makes every step after the first cheap.
+        prefixes = "".join(" ".join(map(str, ids + greedy[:i])) + "\n" for i in range(len(greedy)))
+        steps = subprocess.run(["engine/engine", "model.bin", "--max", "1", *mode], input=prefixes,
+                               capture_output=True, text=True, check=True).stdout.split()
         report[mode[0][2:] if mode else "float32"] = {
+            "same_next_token_given_the_same_history": sum(int(a) == b for a, b in zip(steps, greedy)),
             "max_logit_error": round((got - want).abs().max().item(), 4),
             "mean_logit_error": round((got - want).abs().mean().item(), 4),
             "same_tokens_before_first_difference": next(

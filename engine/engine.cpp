@@ -166,7 +166,82 @@ static void multiply(const W* w, const float* x, int cols, int n, float* out, in
     }
 }
 
-// Row-major weights, either float or int8 with one scale per row.
+// int8 weights keep one scale per block of 32 values in a row, so a single large weight only
+// coarsens its own block and not the whole row.
+const int BLOCK = 32;
+static inline int blocks_in(int cols) { return (cols + BLOCK - 1) / BLOCK; }
+
+// Like block(), for int8 weights: each block's partial sums are scaled before they are added up.
+template <int R, int N>
+static INLINE void block8(const int8_t* w, const float* scale, const float* x, int cols, int stride, float* out,
+                          int out_stride) {
+    const int nb = blocks_in(cols);
+    v8 acc[R][N] = {};
+    float tail[R][N] = {};
+    for (int b = 0; b < nb; b++) {
+        v8 part[R][N] = {};
+        int c = b * BLOCK;
+        const int end = std::min(cols, c + BLOCK);
+        for (; c + 8 <= end; c += 8) {
+            v8 in[N];
+            for (int n = 0; n < N; n++) load8(x + (size_t)n * stride + c, in[n]);
+            for (int r = 0; r < R; r++) {
+                v8 wv;
+                load8(w + (size_t)r * cols + c, wv);
+                for (int n = 0; n < N; n++) part[r][n] += wv * in[n];
+            }
+        }
+        for (int r = 0; r < R; r++) {
+            const float k = scale[(size_t)r * nb + b];
+            for (int n = 0; n < N; n++) {
+                acc[r][n] += part[r][n] * k;
+                for (int t = c; t < end; t++)
+                    tail[r][n] += (float)w[(size_t)r * cols + t] * x[(size_t)n * stride + t] * k;
+            }
+        }
+    }
+    for (int r = 0; r < R; r++)
+        for (int n = 0; n < N; n++) {
+            const v8 a = acc[r][n];
+            out[(size_t)n * out_stride + r] = a[0] + a[1] + a[2] + a[3] + a[4] + a[5] + a[6] + a[7] + tail[r][n];
+        }
+}
+
+// multiply() for int8 weights.
+static void multiply8(const int8_t* w, const float* scale, const float* x, int cols, int n, float* out, int rows,
+                      int first, int last) {
+    const int batch = 32, nb = blocks_in(cols);
+    for (int n0 = 0; n0 < n; n0 += batch) {
+        const int n1 = std::min(n, n0 + batch);
+        int r = first;
+        for (; r + 4 <= last; r += 4) {
+            const int8_t* wr = w + (size_t)r * cols;
+            const float* sr = scale + (size_t)r * nb;
+            int i = n0;
+            for (; i + 2 <= n1; i += 2)
+                block8<4, 2>(wr, sr, x + (size_t)i * cols, cols, cols, out + (size_t)i * rows + r, rows);
+            if (i < n1) block8<4, 1>(wr, sr, x + (size_t)i * cols, cols, cols, out + (size_t)i * rows + r, rows);
+        }
+        for (; r < last; r++)
+            for (int i = n0; i < n1; i++)
+                block8<1, 1>(w + (size_t)r * cols, scale + (size_t)r * nb, x + (size_t)i * cols, cols, cols,
+                             out + (size_t)i * rows + r, rows);
+    }
+}
+
+// Scales one vector (a weight row or a layer input) to int8, block by block.
+static void to_int8(const float* v, int cols, int8_t* q, float* scale) {
+    for (int b = 0; b < blocks_in(cols); b++) {
+        const int from = b * BLOCK, end = std::min(cols, from + BLOCK);
+        float top = 0;
+        for (int c = from; c < end; c++) top = std::max(top, std::fabs(v[c]));
+        scale[b] = top / 127.0f;
+        const float inv = top > 0 ? 127.0f / top : 0;
+        for (int c = from; c < end; c++) q[c] = (int8_t)std::lrintf(v[c] * inv);
+    }
+}
+
+// Row-major weights, either float or int8.
 struct Matrix {
     int rows = 0, cols = 0;
     std::vector<float> f, scale;
@@ -174,21 +249,17 @@ struct Matrix {
     bool int_inputs = false;
 
     void quantize() {
+        const int nb = blocks_in(cols);
         q.resize(f.size());
-        scale.resize(rows);
-        for (int r = 0; r < rows; r++) {
-            float top = 0;
-            for (int c = 0; c < cols; c++) top = std::max(top, std::fabs(f[(size_t)r * cols + c]));
-            scale[r] = top / 127.0f;
-            float inv = top > 0 ? 127.0f / top : 0;
-            for (int c = 0; c < cols; c++)
-                q[(size_t)r * cols + c] = (int8_t)std::lrintf(f[(size_t)r * cols + c] * inv);
-        }
+        scale.resize((size_t)rows * nb);
+        for (int r = 0; r < rows; r++)
+            to_int8(&f[(size_t)r * cols], cols, &q[(size_t)r * cols], &scale[(size_t)r * nb]);
         std::vector<float>().swap(f);
     }
     void row(int r, float* out) const {
         for (int c = 0; c < cols; c++)
-            out[c] = q.empty() ? f[(size_t)r * cols + c] : q[(size_t)r * cols + c] * scale[r];
+            out[c] = q.empty() ? f[(size_t)r * cols + c]
+                               : q[(size_t)r * cols + c] * scale[(size_t)r * blocks_in(cols) + c / BLOCK];
     }
     // out[i] = this * in[i] for n inputs stored one after another.
     void mul(const float* in, float* out, int n, Pool& pool) const {
@@ -197,32 +268,28 @@ struct Matrix {
             return;
         }
         if (!int_inputs) {  // int8 weights, float activations
-            pool.run(rows, [&](int a, int b) {
-                multiply(q.data(), in, cols, n, out, rows, a, b);
-                for (int i = 0; i < n; i++)
-                    for (int r = a; r < b; r++) out[(size_t)i * rows + r] *= scale[r];
-            });
+            pool.run(rows, [&](int a, int b) { multiply8(q.data(), scale.data(), in, cols, n, out, rows, a, b); });
             return;
         }
         // Dynamic quantization of each input, then integer dot products.
+        const int nb = blocks_in(cols);
         std::vector<int8_t> x((size_t)n * cols);
-        std::vector<float> in_scale(n);
-        for (int i = 0; i < n; i++) {
-            const float* v = in + (size_t)i * cols;
-            float top = 0;
-            for (int c = 0; c < cols; c++) top = std::max(top, std::fabs(v[c]));
-            in_scale[i] = top / 127.0f;
-            const float inv = top > 0 ? 127.0f / top : 0;
-            for (int c = 0; c < cols; c++) x[(size_t)i * cols + c] = (int8_t)std::lrintf(v[c] * inv);
-        }
+        std::vector<float> in_scale((size_t)n * nb);
+        for (int i = 0; i < n; i++)
+            to_int8(in + (size_t)i * cols, cols, &x[(size_t)i * cols], &in_scale[(size_t)i * nb]);
         pool.run(rows, [&](int a, int b) {
             for (int r = a; r < b; r++) {
                 const int8_t* w = &q[(size_t)r * cols];
                 for (int i = 0; i < n; i++) {
                     const int8_t* v = &x[(size_t)i * cols];
-                    int32_t sum = 0;
-                    for (int c = 0; c < cols; c++) sum += (int32_t)w[c] * (int32_t)v[c];
-                    out[(size_t)i * rows + r] = sum * scale[r] * in_scale[i];
+                    float total = 0;
+                    for (int k = 0; k < nb; k++) {
+                        int32_t sum = 0;
+                        for (int c = k * BLOCK, end = std::min(cols, c + BLOCK); c < end; c++)
+                            sum += (int32_t)w[c] * (int32_t)v[c];
+                        total += sum * scale[(size_t)r * nb + k] * in_scale[(size_t)i * nb + k];
+                    }
+                    out[(size_t)i * rows + r] = total;
                 }
             }
         });

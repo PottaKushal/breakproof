@@ -170,6 +170,22 @@ class Engine(unittest.TestCase):
             mean_error = sum(abs(float(a) - b) for a, b in zip(got, want)) / len(want)
             self.assertLess(mean_error, 0.05 * (max(want) - min(want)), mode)
 
+    def test_int8_copes_with_a_few_large_weights(self):
+        # Real checkpoints have outliers. With one scale per row they coarsen every other weight in the row.
+        cfg = dict(CFG, hidden=96, inter=128, layers=1)
+        weights = make_weights(cfg, 3)
+        rng = random.Random(4)
+        for name, w in weights.items():
+            if isinstance(w[0], list) and "embed" not in name:
+                for row in w:
+                    row[rng.randrange(len(row))] = 12.0
+        write(f"{self.dir.name}/spiky.bin", cfg, weights)
+        prompt = [3, 7, 1, 19]
+        want = reference_logits(cfg, weights, prompt)
+        got, = self.run_engine([prompt], "--logits", "--int8", path=f"{self.dir.name}/spiky.bin")
+        mean_error = sum(abs(float(a) - b) for a, b in zip(got, want)) / len(want)
+        self.assertLess(mean_error, 0.005 * (max(want) - min(want)))
+
     def test_bf16_file(self):
         write(f"{self.dir.name}/half.bin", CFG, self.weights, "bf16")
         got, = self.run_engine([[3, 7, 1]], "--logits", path=f"{self.dir.name}/half.bin")
