@@ -39,7 +39,12 @@ each preferring the right final decision over the tempting wrong one. Test cases
 With DPO the weakest kinds are moved accounts that are no longer in force (89.7%) and split payments (92.3%).
 Before the checker, the DPO model was wrong in 1.8% of actions; the checker brought that to 1.2%. It did not
 catch any of the LoRA model's wrong actions.
-One training run on synthetic data (`results/lora_dpo_v2.json`).
+On synthetic data (`results/lora_dpo_v2.json`).
+
+**These figures did not reproduce.** A second run of the same code and seed on another free GPU service gave
+LoRA 85.2% correct with 8.0% wrong actions, and LoRA + DPO 91.5% with 10.0% (`results/lora_dpo_v2_run2.json`).
+Rules give 78.0% and 9.9%. Both fine-tuned models still resolve more than the rules, but how often they act
+wrongly varies a lot between runs, and the kinds they fail on differ from run to run.
 
 ## Version 1 results (easier data, not comparable with version 2; files in results/v1)
 | Solver | 120 breaks | 400 breaks | Wrong among actions (400) |
