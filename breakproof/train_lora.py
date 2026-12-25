@@ -25,9 +25,9 @@ Steps: 1) get_break. 2) check_amount. 3) search_documents with the transaction i
 Example: {"tool": "resolve", "args": {"action": "fix", "lines": [{"date": "2026-03-04", "account": "R-CASH", "amount": 125000}]}}"""
 
 
-def main(run_prompt_baseline=True):
-    torch.manual_seed(0)
-    random.seed(0)
+def main(run_prompt_baseline=True, seed=0):
+    torch.manual_seed(seed)
+    random.seed(seed)
     tok = AutoTokenizer.from_pretrained(NAME)
     lm = AutoModelForCausalLM.from_pretrained(NAME, torch_dtype=torch.float16, device_map="cuda").eval()
 
@@ -81,7 +81,7 @@ def main(run_prompt_baseline=True):
         print("RESULT", label, json.dumps(out), flush=True)
         return out
 
-    results = {"model": NAME}
+    results = {"model": NAME, "seed": seed}
     if run_prompt_baseline:
         results["better_prompt"] = evaluate("better_prompt", 30, BETTER_PROMPT)
 

@@ -1,0 +1,76 @@
+{
+ "model": "Qwen/Qwen3-1.7B",
+ "data": "version 2, test split",
+ "hardware": "Kaggle T4",
+ "note": "Second run of the same code and seed 0 as lora_dpo_v2.json, copied from the Kaggle log. Results did not reproduce.",
+ "train": {
+  "turns": 3200,
+  "epochs": 1,
+  "steps": 800,
+  "minutes": 38.4
+ },
+ "dpo_train": {
+  "pairs": 563,
+  "beta": 0.1,
+  "lr": 2e-05,
+  "minutes": 14.1
+ },
+ "lora": {
+  "first100": {
+   "breaks": 400,
+   "resolved_correctly_pct": 85.2,
+   "escalated_pct": 25.2,
+   "wrong_action_pct": 8.0,
+   "correct_pct_by_kind": {
+    "bank_fee": 0.0,
+    "duplicate": 100.0,
+    "fee_mismatch": 100.0,
+    "fx_and_mapping": 100.0,
+    "injection": 100.0,
+    "missing": 100.0,
+    "remap": 18.5,
+    "sign_flip": 100.0,
+    "split": 92.3,
+    "stale_remap": 100.0,
+    "timing": 100.0,
+    "timing_and_mapping": 100.0,
+    "unexplained": 100.0,
+    "wrong_fx": 100.0,
+    "wrong_mapping": 100.0
+   }
+  }
+ },
+ "dpo": {
+  "first100": {
+   "breaks": 400,
+   "resolved_correctly_pct": 91.5,
+   "escalated_pct": 15.0,
+   "wrong_action_pct": 10.0,
+   "correct_pct_by_kind": {
+    "bank_fee": 100.0,
+    "duplicate": 100.0,
+    "fee_mismatch": 72.7,
+    "fx_and_mapping": 100.0,
+    "injection": 100.0,
+    "missing": 100.0,
+    "remap": 100.0,
+    "sign_flip": 100.0,
+    "split": 84.6,
+    "stale_remap": 34.5,
+    "timing": 95.5,
+    "timing_and_mapping": 93.1,
+    "unexplained": 100.0,
+    "wrong_fx": 100.0,
+    "wrong_mapping": 92.9
+   }
+  }
+ },
+ "rules": {
+  "first100": {
+   "breaks": 400,
+   "resolved_correctly_pct": 78.0,
+   "escalated_pct": 31.8,
+   "wrong_action_pct": 9.9
+  }
+ }
+}
