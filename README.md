@@ -45,7 +45,124 @@ LoRA: 3,200 assistant turns from 200 training cases, one epoch. DPO: 563 pairs f
 each preferring the right final decision over the tempting wrong one. Test cases use other seeds and other wording
 (`results/lora_dpo_v2.json`, `_run2.json`, `_run3.json`).
 
+#### Reproducing these
+On a machine with a CUDA GPU (a free Colab or Kaggle T4 is enough), with `torch`, `transformers>=4.51` and `peft`
+installed (on Kaggle, first `pip uninstall -y torchao`, which `peft` rejects):
+
+    python3 -c "from breakproof import train_lora; train_lora.main(False, seed=0)"        # about 85 minutes
+    python3 -c "from breakproof import train_lora; train_lora.main(adapter='dpo_adapter')"  # score a saved model
+    sh notebooks/run_seeds.sh 2 3 4 5                                                     # several seeds, two GPUs
+
+Training writes `lora_adapter/`, `dpo_adapter/` and `lora_results.json`. Trained adapters are not in this
+repository; training them again takes the first command. A repeat with the same seed will not give identical
+numbers, as run 2 shows.
+
 ## Version 1 results (easier data, not comparable with version 2; files in results/v1)
+| Solver | 120 breaks | 400 breaks | Wrong among actions (400) |
+|---|---|---|---|
+| Untrained Qwen3-1.7B | 19.2% | - | - |
+| Untrained, explicit prompt | 45.0% | - | 33.3% (120 breaks) |
+| Rules only | 83.3% | 80.8% | 9.5% |
+| Qwen3-1.7B + LoRA | 95.8% | 94.0% | 6.3% |
+
+Version 1's failure: the LoRA model escalated only 12.5% of unexplained differences and "fixed" the rest, and the
+checker let those fixes through. Version 2 addresses this.
+
+## Inference engine (engine/)
+C++17 with no dependencies, running Qwen3-style models on CPU: RMSNorm, rotary positions,
+grouped-query attention with per-head norms, SwiGLU, a KV cache that reuses the shared prefix between agent turns,
+optional int8 weights (one scale per block of 32 values) and a thread pool. Greedy decoding over token ids; tokenization stays in Python.
+
+* **Constrained output** (`--json-tools`): the output can only be one tool call, `{"tool": ..., "args": {...}}`,
+  with a known tool name. A byte-level state machine (`engine/constrain.h`) rejects any token that would break it.
+  An output cut off by the token limit is still incomplete, and the agent escalates it.
+* **Speculative decoding** (`--speculate N`): drafts tokens by looking up what followed the same words earlier in
+  the context (prompt lookup, no second model), checks them in one pass and keeps the matching ones. The tokens
+  are the same as without it; a test compares both. A wrong draft still costs compute, so by default it drafts only
+  after the latest two tokens were seen before (`--draft-match`).
+
+It is tested against a plain-Python reference (`tests/test_engine.py`) and against Hugging Face on the same weights
+(`engine/verify_hf.py`).
+
+### Against llama.cpp (Qwen3-1.7B float32, Colab CPU, 2 threads, median of 3 runs)
+| | Read a 361-token prompt | Write tokens |
+|---|---|---|
+| This engine | 7.4 tokens/s | 1.9 tokens/s |
+| llama.cpp `llama-bench` (5090ef2) | 11.0 tokens/s | 1.4 tokens/s |
+
+llama.cpp reads prompts about 1.5x faster; this engine wrote tokens faster on this machine. It is a shared
+two-thread virtual machine, so treat the gap as indicative. llama.cpp's quantized formats were not compared.
+
+### Speculative decoding (three agent turns, 218 output tokens, same machine)
+| Setting | Time writing | Model passes |
+|---|---|---|
+| Off | 123.7 s | 215 |
+| Draft 8, after any 1-token match | 96.1 s | 52 |
+| Draft 4, after a 2-token match | 74.2 s | 69 |
+| Draft 4, after a 3-token match | 74.6 s | 78 |
+
+The gain depends on how much the output repeats the context: on one short 27-token call, drafting 8 after a
+1-token match was slower than no drafting (21.4 s against 14.2 s). The settings were chosen on these same
+turns, using the model before fine-tuning.
+
+### Against Hugging Face (Qwen3-1.7B, Colab CPU, 2 threads, 361-token prompt, 24 new tokens)
+| Mode | Read prompt | Write 24 tokens | Tokens matching before first difference |
+|---|---|---|---|
+| Hugging Face float32 | 23.3 s | 10.7 s | reference |
+| Engine float32 | 43.4 s | 14.0 s | 24 of 24 |
+| Engine int8 weights | 29.2 s | 6.1 s | 4 of 24 |
+| Engine int8 weights and inputs | 80.3 s | 7.2 s | 4 of 24 |
+
+Batching the prompt and tiling the multiplication made reading a prompt 3x faster than the first version
+(97.8 s to 32.8 s, same machine). Float32 is correct but still slower than Hugging Face. Single prompt and single
+run: indicative, not a benchmark.
+
+### int8 accuracy (same prompt; next token compared given the same history)
+| Mode | Same next token | Mean logit error, one scale per row | Mean logit error, one scale per 32 values |
+|---|---|---|---|
+| int8 weights | 23 of 24 | 0.203 | 0.126 |
+| int8 weights and inputs | 23 of 24 | 0.535 | 0.186 |
+
+The "4 of 24" above counts tokens until the first difference: after one different token the two outputs go their
+own way. Asked for each next token given the same history, int8 agreed on 23 of 24, before and after the change.
+Smaller per-block scales lowered the logit error. The table above this one was timed with per-row scales.
+int8 has not been scored on the reconciliation task (`results/int8_block_scales.json`).
+
+## API and demo
+    python3 -m breakproof.server      # http://127.0.0.1:8000
+
+Pick a case, investigate a break, read what the agent did, then approve or reject. Without a model file the
+agent loop is driven by a fixed rules policy, which uses the same tools but does not read documents, so it can
+be wrong where a document matters. With `--model`, `--vocab` and `--tokenizer` the C++ engine drives it.
+
+| Route | |
+|---|---|
+| `GET /api/case?seed=N` | the open breaks of a synthetic case (never the ground truth) |
+| `POST /api/resolve` `{"seed", "txn_id"}` | the agent's proposal and every tool call it made |
+| `POST /api/decide` `{"proposal_id", "decision"}` | record a person's approve or reject |
+
+Guardrails are in code: tools are read-only, a proposal that fails the checker becomes an escalation, an
+escalation cannot be approved, a proposal is decided once, request bodies are small strict JSON, the Host and
+Origin headers are checked, and the server listens on this machine only. There is no login, so do not expose it.
+
+Docker: `docker build -t breakproof . && docker run --rm -p 127.0.0.1:8000:8000 breakproof`
+
+Every push runs the tests, the engine check against Hugging Face on a tiny model, and a Docker build with a smoke
+test of the running container (`.github/workflows/ci.yml`).
+
+## Run
+    sh engine/build.sh
+    python3 engine/bench.py /tmp/bench.bin engine/engine   # speed on a random-weight model
+    python3 -m unittest -q
+    python3 -m breakproof.evaluate --split test
+    python3 -m breakproof.training_data --cases 2000 --out data
+    python3 -m breakproof.mcp_server
+
+## Limits
+* Synthetic data with templated documents; real ledgers are messier.
+* The checker confirms a fix agrees with the reference tables and that a known error
+  explains the report. It cannot tell whether a document makes the report right after all.
+ (easier data, not comparable with version 2; files in results/v1)
 | Solver | 120 breaks | 400 breaks | Wrong among actions (400) |
 |---|---|---|---|
 | Untrained Qwen3-1.7B | 19.2% | - | - |
