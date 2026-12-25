@@ -8,7 +8,7 @@ import random
 import time
 
 import torch
-from peft import LoraConfig, get_peft_model
+from peft import LoraConfig, PeftModel, get_peft_model
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from . import agent, dpo, generate, training_data
@@ -25,7 +25,8 @@ Steps: 1) get_break. 2) check_amount. 3) search_documents with the transaction i
 Example: {"tool": "resolve", "args": {"action": "fix", "lines": [{"date": "2026-03-04", "account": "R-CASH", "amount": 125000}]}}"""
 
 
-def main(run_prompt_baseline=True, seed=0):
+def main(run_prompt_baseline=True, seed=0, adapter=None):
+    """Train and score. With `adapter`, only score a saved adapter folder on the same test breaks."""
     torch.manual_seed(seed)
     random.seed(seed)
     tok = AutoTokenizer.from_pretrained(NAME)
@@ -80,6 +81,10 @@ def main(run_prompt_baseline=True, seed=0):
             out["outcomes"][r] = out["outcomes"].get(r, 0) + 1
         print("RESULT", label, json.dumps(out), flush=True)
         return out
+
+    if adapter:
+        lm = PeftModel.from_pretrained(lm, adapter).eval()
+        return evaluate("adapter", EVAL_CASES, agent.SYSTEM)
 
     results = {"model": NAME, "seed": seed}
     if run_prompt_baseline:
