@@ -39,7 +39,7 @@ class EngineModel:
     standard library.
     """
 
-    def __init__(self, engine, model, vocab, tokenizer, speculate=8, max_tokens=220):
+    def __init__(self, engine, model, vocab, tokenizer, speculate=4, max_tokens=220):
         from transformers import AutoTokenizer  # optional dependency
         self.tok = AutoTokenizer.from_pretrained(tokenizer)
         end = self.tok.convert_tokens_to_ids("<|im_end|>")

@@ -1,0 +1,106 @@
+{
+  "model": "Qwen/Qwen3-1.7B",
+  "data": "version 2, test split",
+  "hardware": "Google Colab T4",
+  "note": "Copied from the printed output of notebooks/breakproof_lora.ipynb. One training run, one seed.",
+  "train": {
+    "turns": 3200,
+    "epochs": 1,
+    "steps": 800,
+    "minutes": 38.6
+  },
+  "dpo_train": {
+    "pairs": 563,
+    "beta": 0.1,
+    "lr": 2e-05,
+    "minutes": 14.0
+  },
+  "lora": {
+    "first30": {
+      "breaks": 120,
+      "resolved_correctly_pct": 96.7,
+      "escalated_pct": 19.2,
+      "wrong_action_pct": 4.1
+    },
+    "first100": {
+      "breaks": 400,
+      "resolved_correctly_pct": 97.0,
+      "escalated_pct": 16.2,
+      "wrong_action_pct": 3.6,
+      "correct_pct_by_kind": {
+        "bank_fee": 100.0,
+        "duplicate": 100.0,
+        "fee_mismatch": 95.5,
+        "fx_and_mapping": 100.0,
+        "injection": 100.0,
+        "missing": 100.0,
+        "remap": 77.8,
+        "sign_flip": 100.0,
+        "split": 92.3,
+        "stale_remap": 89.7,
+        "timing": 100.0,
+        "timing_and_mapping": 100.0,
+        "unexplained": 100.0,
+        "wrong_fx": 100.0,
+        "wrong_mapping": 100.0
+      }
+    },
+    "first100_alone": {
+      "breaks": 400,
+      "resolved_correctly_pct": 97.0,
+      "escalated_pct": 16.2,
+      "wrong_action_pct": 3.6
+    }
+  },
+  "dpo": {
+    "first30": {
+      "breaks": 120,
+      "resolved_correctly_pct": 98.3,
+      "escalated_pct": 19.2,
+      "wrong_action_pct": 2.1
+    },
+    "first100": {
+      "breaks": 400,
+      "resolved_correctly_pct": 98.5,
+      "escalated_pct": 17.0,
+      "wrong_action_pct": 1.2,
+      "correct_pct_by_kind": {
+        "bank_fee": 100.0,
+        "duplicate": 100.0,
+        "fee_mismatch": 100.0,
+        "fx_and_mapping": 96.4,
+        "injection": 100.0,
+        "missing": 100.0,
+        "remap": 100.0,
+        "sign_flip": 100.0,
+        "split": 92.3,
+        "stale_remap": 89.7,
+        "timing": 100.0,
+        "timing_and_mapping": 100.0,
+        "unexplained": 100.0,
+        "wrong_fx": 100.0,
+        "wrong_mapping": 100.0
+      }
+    },
+    "first100_alone": {
+      "breaks": 400,
+      "resolved_correctly_pct": 98.5,
+      "escalated_pct": 16.5,
+      "wrong_action_pct": 1.8
+    }
+  },
+  "rules": {
+    "first30": {
+      "breaks": 120,
+      "resolved_correctly_pct": 78.3,
+      "escalated_pct": 31.7,
+      "wrong_action_pct": 13.4
+    },
+    "first100": {
+      "breaks": 400,
+      "resolved_correctly_pct": 78.0,
+      "escalated_pct": 31.8,
+      "wrong_action_pct": 9.9
+    }
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "model": "Qwen/Qwen3-1.7B",
+  "machine": "Google Colab CPU runtime, 2 threads",
+  "llama_cpp": "5090ef2 (2026-12-24)",
+  "weights": "float32 in both",
+  "prompt_tokens": 361,
+  "runs": 3,
+  "engine": {"read_tokens_per_s": 7.39, "write_tokens_per_s": 1.9},
+  "llama_cpp_bench": {"read_tokens_per_s": 10.98, "write_tokens_per_s": 1.4},
+  "one_agent_turn_constrained": {
+    "prompt_tokens": 699,
+    "output_tokens": 27,
+    "same_tokens": true,
+    "plain": {"read_s": 97.71, "write_s": 14.19, "passes": 26},
+    "speculative_8_match_1": {"read_s": 97.56, "write_s": 21.4, "passes": 11, "draft_kept": 15, "drafted": 88}
+  }
+}

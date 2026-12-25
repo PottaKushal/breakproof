@@ -1,0 +1,38 @@
+{
+  "model": "Qwen/Qwen3-1.7B (not fine-tuned)",
+  "machine": "Google Colab CPU runtime, 2 threads",
+  "turns": 3,
+  "output_tokens": 218,
+  "same_tokens_in_every_setting": true,
+  "settings": [
+    {
+      "speculate": 0,
+      "write_s": 123.74,
+      "passes": 215
+    },
+    {
+      "speculate": 8,
+      "draft_match": 1,
+      "write_s": 96.07,
+      "passes": 52,
+      "kept": 163,
+      "drafted": 400
+    },
+    {
+      "speculate": 4,
+      "draft_match": 2,
+      "write_s": 74.15,
+      "passes": 69,
+      "kept": 146,
+      "drafted": 228
+    },
+    {
+      "speculate": 4,
+      "draft_match": 3,
+      "write_s": 74.55,
+      "passes": 78,
+      "kept": 137,
+      "drafted": 212
+    }
+  ]
+}

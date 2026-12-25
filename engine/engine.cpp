@@ -3,8 +3,8 @@
 // --int8 quantizes the weights; --int8-acts also quantizes each layer input (faster, less accurate).
 // --json-tools limits the output to one tool call; it needs --vocab, the bytes of every token.
 // --speculate N drafts up to N tokens by copying from earlier in the context and checks them in
-// one pass. The output is the same tokens as without it. --draft-match M (1 to 3) drafts only after the
-// latest M tokens were seen before: a wrong guess still costs compute, so guessing less can be faster.
+// one pass. The output is the same tokens as without it. --draft-match M (1 to 3, default 2) drafts only
+// after the latest M tokens were seen before: a wrong guess still costs compute, so guessing less can be faster.
 //
 //   engine model.bin [--int8 | --int8-acts] [--threads N] [--max N] [--eos ID]... [--logits]
 //                    [--speculate N [--draft-match M]] [--vocab tokens.bin --json-tools name,name]
@@ -519,7 +519,7 @@ int main(int argc, char** argv) {
     std::vector<int> eos;
     std::vector<std::string> tools;
     std::string vocab_path;
-    int speculate = 0, draft_match = 1;
+    int speculate = 0, draft_match = 2;
     for (int i = 2; i < argc; i++) {
         std::string a = argv[i];
         auto number = [&] {
