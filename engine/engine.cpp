@@ -1,8 +1,12 @@
 // BreakProof inference engine: Qwen3-style decoder on CPU, no dependencies.
 // KV cache with prefix reuse, optional int8 weights, greedy decoding.
 // --int8 quantizes the weights; --int8-acts also quantizes each layer input (faster, less accurate).
+// --json-tools limits the output to one tool call; it needs --vocab, the bytes of every token.
+// --speculate N drafts up to N tokens by copying from earlier in the context and checks them in
+// one pass. The output is the same tokens as without it.
 //
-//   engine model.bin [--int8 | --int8-acts] [--threads N] [--max N] [--logits]
+//   engine model.bin [--int8 | --int8-acts] [--threads N] [--max N] [--eos ID]... [--logits]
+//                    [--speculate N] [--vocab tokens.bin --json-tools name,name]
 //
 // Reads one prompt per line (space-separated token ids), writes one line of output:
 // the generated ids, or with --logits the logits for the last prompt position.
@@ -14,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <mutex>
@@ -26,6 +31,8 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#include "constrain.h"
 
 #ifdef __AVX2__
 #include <immintrin.h>
@@ -319,9 +326,21 @@ public:
         const size_t chunk = 256;  // bounds the scratch memory of a long prompt
         for (size_t i = keep; i < ids.size(); i += chunk)
             x = forward(ids.data() + i, (int)std::min(chunk, ids.size() - i));
-        return logits(x);
+        return logits(last(x));
     }
-    std::vector<float> next(int id) { return logits(forward(&id, 1)); }
+    std::vector<float> next(int id) { return logits(last(forward(&id, 1))); }
+    // Logits after each of the tokens, one vocabulary-sized row per token.
+    std::vector<float> extend(const std::vector<int>& ids) {
+        std::vector<float> x = forward(ids.data(), (int)ids.size());
+        std::vector<float> normed(x.size()), out(ids.size() * m_.cfg.vocab);
+        const size_t h = m_.cfg.hidden;
+        for (size_t t = 0; t < ids.size(); t++) rms_norm(&x[t * h], m_.norm_out, m_.cfg.rms_eps, &normed[t * h]);
+        (m_.cfg.tied ? m_.embed : m_.head).mul(normed.data(), out.data(), (int)ids.size(), pool_);
+        return out;
+    }
+    // Forgets everything after the first n tokens, for drafts that turned out wrong.
+    void rewind(size_t n) { truncate(n); }
+    size_t length() const { return seen_.size(); }
     size_t reused() const { return reused_; }
 
 private:
@@ -341,7 +360,10 @@ private:
             x[i + half] = b * c + a * s;
         }
     }
-    // Runs n tokens through every layer and returns the last one's hidden state.
+    std::vector<float> last(const std::vector<float>& x) const {
+        return std::vector<float>(x.end() - m_.cfg.hidden, x.end());
+    }
+    // Runs n tokens through every layer and returns their hidden states.
     std::vector<float> forward(const int* ids, int count) {
         const Config& c = m_.cfg;
         const size_t start = seen_.size(), n = count;
@@ -410,7 +432,7 @@ private:
             for (size_t i = 0; i < n * h; i++) x[i] += out[i];
         }
         seen_.insert(seen_.end(), ids, ids + n);
-        return std::vector<float>(x.end() - h, x.end());
+        return x;
     }
     std::vector<float> logits(const std::vector<float>& x) {
         std::vector<float> n(m_.cfg.hidden), out(m_.cfg.vocab);
@@ -426,11 +448,77 @@ private:
     size_t reused_ = 0;
 };
 
+// The bytes of each token id: "BPTK", a count, then a length and the bytes for every token.
+static std::vector<std::string> load_vocab(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    char magic[4];
+    uint32_t count = 0;
+    if (!f.read(magic, 4) || std::memcmp(magic, "BPTK", 4) != 0 || !f.read((char*)&count, 4) || count > (1u << 22))
+        die("not a BreakProof vocabulary file: " + path);
+    std::vector<std::string> out(count);
+    for (auto& token : out) {
+        uint16_t size = 0;
+        if (!f.read((char*)&size, 2)) die("vocabulary file is truncated");
+        token.resize(size);
+        if (size && !f.read(&token[0], size)) die("vocabulary file is truncated");
+    }
+    return out;
+}
+
+// Greedy choice, limited by the grammar when there is one.
+struct Chooser {
+    const std::vector<std::string>* vocab = nullptr;
+    const std::vector<int>* eos = nullptr;
+
+    bool is_eos(int id) const { return std::find(eos->begin(), eos->end(), id) != eos->end(); }
+    bool allowed(const ToolCallGrammar& state, int id) const {
+        if (id >= (int)vocab->size() || (*vocab)[id].empty() || is_eos(id)) return false;
+        ToolCallGrammar trial = state;
+        return trial.feed((*vocab)[id]);
+    }
+    // -1 ends the output. `state` is null when the output is not constrained.
+    int pick(const float* logits, int n, const ToolCallGrammar* state) const {
+        if (state && state->done()) return -1;
+        int best = (int)(std::max_element(logits, logits + n) - logits);
+        if (!state) return is_eos(best) ? -1 : best;
+        if (allowed(*state, best)) return best;
+        std::vector<int> order(n);
+        for (int i = 0; i < n; i++) order[i] = i;
+        auto better = [&](int a, int b) { return logits[a] != logits[b] ? logits[a] > logits[b] : a < b; };
+        for (int from = 0, step = 64; from < n; from += step, step *= 4) {
+            int to = std::min(n, from + step);
+            std::partial_sort(order.begin() + from, order.begin() + to, order.end(), better);
+            for (int i = from; i < to; i++)
+                if (allowed(*state, order[i])) return order[i];
+        }
+        return -1;  // no token can continue the call
+    }
+};
+
+// Guess the next tokens by finding where the latest few appeared before (prompt lookup).
+// A tool call mostly copies ids, dates and amounts from the tool results, so this often hits.
+static std::vector<int> draft_tokens(const std::vector<int>& history, int most) {
+    for (int width = 3; width >= 1; width--) {
+        if ((int)history.size() <= width) continue;
+        for (int at = (int)history.size() - width - 1; at >= 0; at--) {
+            if (!std::equal(history.end() - width, history.end(), history.begin() + at)) continue;
+            auto from = history.begin() + at + width;
+            return std::vector<int>(from, from + std::min<size_t>(most, history.end() - from));
+        }
+    }
+    return {};
+}
+
 int main(int argc, char** argv) {
-    if (argc < 2) die("usage: engine model.bin [--int8 | --int8-acts] [--threads N] [--max N] [--eos ID]... [--logits]");
+    if (argc < 2)
+        die("usage: engine model.bin [--int8 | --int8-acts] [--threads N] [--max N] [--eos ID]... [--logits] "
+            "[--speculate N] [--vocab FILE --json-tools a,b]");
     bool int8 = false, int_inputs = false, dump = false;
     int threads = std::max(1u, std::thread::hardware_concurrency()), limit = 220;
     std::vector<int> eos;
+    std::vector<std::string> tools;
+    std::string vocab_path;
+    int speculate = 0;
     for (int i = 2; i < argc; i++) {
         std::string a = argv[i];
         auto number = [&] {
@@ -443,12 +531,29 @@ int main(int argc, char** argv) {
         else if (a == "--threads") threads = std::max(1, number());
         else if (a == "--max") limit = number();
         else if (a == "--eos") eos.push_back(number());
+        else if (a == "--speculate") speculate = std::max(0, std::min(64, number()));
+        else if (a == "--vocab" || a == "--json-tools") {
+            if (i + 1 >= argc) die(a + " needs a value");
+            if (a == "--vocab") vocab_path = argv[++i];
+            else {
+                std::istringstream names(argv[++i]);
+                for (std::string name; std::getline(names, name, ',');)
+                    if (!name.empty()) tools.push_back(name);
+            }
+        }
         else die("unknown option " + a);
     }
     Model model;
     model.load(argv[1], int8, int_inputs);
     Pool pool(threads);
     Session session(model, pool);
+    std::vector<std::string> vocab;
+    if (!tools.empty()) {
+        if (vocab_path.empty()) die("--json-tools needs --vocab");
+        vocab = load_vocab(vocab_path);
+    }
+    const Chooser choose{&vocab, &eos};
+    const int width = model.cfg.vocab;
     using clock = std::chrono::steady_clock;
     auto seconds = [](clock::time_point a, clock::time_point b) { return std::chrono::duration<double>(b - a).count(); };
 
@@ -464,16 +569,52 @@ int main(int argc, char** argv) {
         if (dump) {
             for (size_t i = 0; i < logits.size(); i++) std::printf("%s%.7g", i ? " " : "", logits[i]);
         } else {
-            int made = 0;
-            while (made < limit) {
-                int best = (int)(std::max_element(logits.begin(), logits.end()) - logits.begin());
-                if (std::find(eos.begin(), eos.end(), best) != eos.end()) break;
-                std::printf("%s%d", made ? " " : "", best);
-                if (++made < limit) logits = session.next(best);
+            ToolCallGrammar grammar(&tools);
+            const ToolCallGrammar* state = tools.empty() ? nullptr : &grammar;
+            std::vector<int> history = ids, made;
+            size_t drafted = 0, accepted = 0, passes = 0;
+            int token = choose.pick(logits.data(), width, state);
+            while (token >= 0 && (int)made.size() < limit) {
+                std::printf("%s%d", made.empty() ? "" : " ", token);
+                made.push_back(token);
+                history.push_back(token);
+                if (state) grammar.feed(vocab[token]);
+                if ((int)made.size() == limit || (state && grammar.done())) break;
+
+                // Feed the last token, plus a draft of what may follow it.
+                std::vector<int> guess = speculate ? draft_tokens(history, speculate) : std::vector<int>();
+                if (guess.empty()) {
+                    logits = session.next(token);
+                    passes++;
+                    token = choose.pick(logits.data(), width, state);
+                    continue;
+                }
+                std::vector<int> batch{token};
+                batch.insert(batch.end(), guess.begin(), guess.end());
+                const size_t before = session.length();
+                std::vector<float> rows = session.extend(batch);
+                passes++;
+                drafted += guess.size();
+                size_t used = 0;  // drafted tokens the model agrees with
+                token = choose.pick(rows.data(), width, state);
+                while (used < guess.size() && token == guess[used]) {
+                    std::printf(" %d", token);
+                    made.push_back(token);
+                    history.push_back(token);
+                    if (state) grammar.feed(vocab[token]);
+                    used++;
+                    accepted++;
+                    if ((int)made.size() >= limit) break;
+                    token = choose.pick(rows.data() + used * width, width, state);
+                }
+                session.rewind(before + 1 + used);  // drop what was computed for wrong guesses
+                // Everything emitted is cached now; `token` is the next one to feed.
             }
             auto t2 = clock::now();
-            std::fprintf(stderr, "prompt %zu tokens (%zu cached) %.2fs, output %d tokens %.2fs\n",
-                         ids.size(), session.reused(), seconds(t0, t1), made, seconds(t1, t2));
+            std::fprintf(stderr, "prompt %zu tokens (%zu cached) %.2fs, output %zu tokens %.2fs, %zu passes",
+                         ids.size(), session.reused(), seconds(t0, t1), made.size(), seconds(t1, t2), passes);
+            if (speculate) std::fprintf(stderr, ", %zu of %zu drafted tokens kept", accepted, drafted);
+            std::fprintf(stderr, "\n");
         }
         std::printf("\n");
         std::fflush(stdout);

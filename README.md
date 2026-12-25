@@ -40,12 +40,19 @@ Version 1's failure: the LoRA model escalated only 12.5% of unexplained differen
 checker let those fixes through. Version 2 addresses this.
 
 ## Inference engine (engine/)
-About 350 lines of C++17 with no dependencies, running Qwen3-style models on CPU: RMSNorm, rotary positions,
+C++17 with no dependencies, running Qwen3-style models on CPU: RMSNorm, rotary positions,
 grouped-query attention with per-head norms, SwiGLU, a KV cache that reuses the shared prefix between agent turns,
 optional int8 weights and a thread pool. Greedy decoding over token ids; tokenization stays in Python.
 
+* **Constrained output** (`--json-tools`): the output can only be one tool call, `{"tool": ..., "args": {...}}`,
+  with a known tool name. A byte-level state machine (`engine/constrain.h`) rejects any token that would break it.
+  An output cut off by the token limit is still incomplete, and the agent escalates it.
+* **Speculative decoding** (`--speculate N`): drafts tokens by looking up what followed the same words earlier in
+  the context (prompt lookup, no second model), checks them in one pass and keeps the matching ones. The tokens
+  are the same as without it; a test compares both. Its speed-up on the real model has not been measured yet.
+
 It is tested against a plain-Python reference (`tests/test_engine.py`) and against Hugging Face on the same weights
-(`engine/verify_hf.py`). Not built yet: constrained output, speculative decoding, llama.cpp benchmark.
+(`engine/verify_hf.py`). Not built yet: a llama.cpp benchmark.
 
 ### Against Hugging Face (Qwen3-1.7B, Colab CPU, 2 threads, 361-token prompt, 24 new tokens)
 | Mode | Read prompt | Write 24 tokens | Tokens matching before first difference |

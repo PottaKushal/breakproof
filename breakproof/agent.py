@@ -56,12 +56,16 @@ def valid_resolution(args):
     return False
 
 
-def resolve_break(model, case, txn_id, max_steps=6):
-    """Returns (resolution, trace)."""
+def steps(case, txn_id, max_steps=6):
+    """The loop as a generator: yields the messages, expects the model's reply.
+
+    Returns (resolution, trace). Written this way so evaluation can advance many
+    breaks together in one batch while keeping exactly the same guardrails.
+    """
     messages = [{"role": "system", "content": SYSTEM},
                 {"role": "user", "content": f"Resolve the break on {txn_id}."}]
     for _ in range(max_steps):
-        reply = model(messages)
+        reply = yield messages
         messages.append({"role": "assistant", "content": reply})
         call = parse_call(reply)
         if call is None:
@@ -79,6 +83,41 @@ def resolve_break(model, case, txn_id, max_steps=6):
             result = {"error": str(err)}
         messages.append({"role": "tool", "content": json.dumps(result)})
     return dict(ESCALATE, reason="step limit"), messages
+
+
+def resolve_break(model, case, txn_id, max_steps=6):
+    """Returns (resolution, trace)."""
+    loop = steps(case, txn_id, max_steps)
+    messages = next(loop)
+    while True:
+        try:
+            messages = loop.send(model(messages))
+        except StopIteration as done:
+            return done.value
+
+
+def resolve_many(batch_model, jobs, width=8):
+    """Resolve (case, txn_id) jobs, `width` at a time.
+
+    `batch_model` takes a list of message lists and returns one reply for each.
+    Results come back in the order of `jobs`.
+    """
+    results = [None] * len(jobs)
+    waiting, active = list(enumerate(jobs)), []
+    while waiting or active:
+        while waiting and len(active) < width:
+            i, (case, txn_id) = waiting.pop(0)
+            loop = steps(case, txn_id)
+            active.append((i, loop, next(loop)))
+        replies = batch_model([messages for _, _, messages in active])
+        still = []
+        for (i, loop, _), reply in zip(active, replies):
+            try:
+                still.append((i, loop, loop.send(reply)))
+            except StopIteration as done:
+                results[i] = done.value
+        active = still
+    return results
 
 
 def solver(model):

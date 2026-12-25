@@ -3,7 +3,7 @@ import subprocess
 import sys
 import unittest
 
-from breakproof import agent, generate, training_data
+from breakproof import agent, dpo, generate, training_data
 from breakproof.evaluate import score
 
 
@@ -26,6 +26,27 @@ class Agent(unittest.TestCase):
             model = replay({f"Resolve the break on {t}.": training_data.conversation(case, t, w)
                             for t, w in truth.items()})
             self.assertEqual(score(agent.solver(model), [(case, truth)])["resolved_correctly_pct"], 100.0)
+
+    def test_batched_resolution_matches_one_at_a_time(self):
+        jobs, turns = [], {}
+        for seed in range(12):
+            case, truth = generate.make_case(seed)
+            for t, want in truth.items():
+                jobs.append((case, t))
+                turns[f"Resolve the break on {t}."] = training_data.conversation(case, t, want)
+        model = replay(turns)
+        together = agent.resolve_many(lambda batch: [model(m) for m in batch], jobs, width=5)
+        self.assertEqual(together, [agent.resolve_break(model, case, t) for case, t in jobs])
+
+    def test_preference_pairs_and_loss(self):
+        pairs = dpo.pairs(range(20))
+        self.assertTrue(pairs)
+        for messages, good, bad in pairs:
+            self.assertNotEqual(good, bad)
+            self.assertEqual(messages[-1]["role"], "tool")
+        # Moving toward the chosen answer lowers the loss; no change gives ln 2.
+        self.assertAlmostEqual(dpo.loss_value(-5, -5, -5, -5), 0.693147, places=5)
+        self.assertLess(dpo.loss_value(-1, -9, -5, -5), dpo.loss_value(-5, -5, -5, -5))
 
     def test_bad_output_escalates(self):
         for reply in ["no json", '{"tool": "resolve", "args": {"action": "delete"}}',

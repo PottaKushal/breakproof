@@ -1,14 +1,16 @@
 """Write a Hugging Face Qwen3 model (optionally with a LoRA adapter merged) as an engine file.
 
-    python3 engine/export.py Qwen/Qwen3-1.7B model.bin [--adapter lora_adapter]
+    python3 engine/export.py Qwen/Qwen3-1.7B model.bin [--adapter lora_adapter] [--tokens tokens.bin]
 
 Needs torch and transformers, so it runs on Colab.
 """
 import argparse
+import json
 
 import torch
-from transformers import AutoModelForCausalLM
+from transformers import AutoModelForCausalLM, AutoTokenizer
 
+import vocab
 from format import header, tensor_names
 
 
@@ -34,7 +36,11 @@ def main():
     ap.add_argument("model")
     ap.add_argument("out")
     ap.add_argument("--adapter", help="LoRA adapter directory to merge first")
+    ap.add_argument("--tokens", help="also write the token bytes for --json-tools")
     args = ap.parse_args()
+    if args.tokens:
+        tok = AutoTokenizer.from_pretrained(args.model)
+        vocab.write(args.tokens, vocab.from_tokenizer(json.loads(tok.backend_tokenizer.to_str())))
     model = AutoModelForCausalLM.from_pretrained(args.model, torch_dtype="auto")
     if args.adapter:
         from peft import PeftModel

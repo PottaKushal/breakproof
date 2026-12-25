@@ -11,11 +11,13 @@ import torch
 from peft import LoraConfig, get_peft_model
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from . import agent, generate, training_data
+from . import agent, dpo, generate, training_data
 from .evaluate import SOLVERS, score
 
 NAME = "Qwen/Qwen3-1.7B"
 TRAIN_CASES, EPOCHS, BATCH, LR = 200, 1, 4, 2e-4
+EVAL_CASES, EVAL_WIDTH = 100, 12            # 400 test breaks, generated 12 at a time
+DPO_SEEDS, DPO_BATCH, DPO_LR, DPO_BETA = range(200, 440), 2, 2e-5, 0.1
 
 BETTER_PROMPT = agent.SYSTEM + """
 Steps: 1) get_break. 2) check_amount. 3) search_documents with the transaction id and the source account.
@@ -33,40 +35,40 @@ def main(run_prompt_baseline=True):
         return tok.apply_chat_template(messages, add_generation_prompt=True, enable_thinking=False,
                                        return_tensors="pt", return_dict=True)
 
-    def reply(messages):
-        enc = encode(messages).to(lm.device)
-        with torch.no_grad():
-            out = lm.generate(**enc, max_new_tokens=220, do_sample=False, use_cache=True)
-        return tok.decode(out[0, enc["input_ids"].shape[1]:], skip_special_tokens=True)
+    tok.padding_side = "left"   # batched generation continues from the last position
+    pad = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
+
+    def reply_batch(conversations):
+        texts = [tok.apply_chat_template(m, tokenize=False, add_generation_prompt=True, enable_thinking=False)
+                 for m in conversations]
+        enc = tok(texts, return_tensors="pt", padding=True, add_special_tokens=False).to(lm.device)
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.float16):
+            out = lm.generate(**enc, max_new_tokens=220, do_sample=False, use_cache=True, pad_token_id=pad)
+        return tok.batch_decode(out[:, enc["input_ids"].shape[1]:], skip_special_tokens=True)
 
     def evaluate(label, n_cases, system):
         cases = [generate.make_case(s, "test") for s in generate.SPLITS["test"][:n_cases]]
         original, agent.SYSTEM = agent.SYSTEM, system
         done, traces, start = {}, [], time.time()
-
-        def report(upto):
+        chunk = 10  # score after every ten cases: free runtimes can stop at any time
+        for first in range(0, len(cases), chunk):
+            part = cases[first:first + chunk]
+            jobs = [(case, t) for case, _ in part for t in agent.open_breaks(case)]
+            for (case, t), (answer, messages) in zip(jobs, agent.resolve_many(reply_batch, jobs, EVAL_WIDTH)):
+                done.setdefault(case["case_id"], {})[t] = answer
+                traces.append({"txn": t, "answer": answer, "messages": messages[1:]})
+            upto = first + len(part)
             # "alone" scores what the model proposed, before the checker could block it.
-            checked = lambda c: done[c["case_id"]]
-            alone = lambda c: {t: a.get("proposed", a) for t, a in done[c["case_id"]].items()}
+            checked = lambda c: done.get(c["case_id"], {})
+            alone = lambda c: {t: a.get("proposed", a) for t, a in done.get(c["case_id"], {}).items()}
             for name, solver in (("checked", checked), ("alone", alone)):
                 r = score(solver, cases[:upto])
                 print("PARTIAL", label, name, upto, "cases", r["resolved_correctly_pct"], r["escalated_pct"],
-                      r["wrong_action_pct"], json.dumps(r["correct_pct_by_kind"], separators=(",", ":")), flush=True)
-
-        for number, (case, _) in enumerate(cases, 1):
-            answers = {}
-            for t in agent.open_breaks(case):
-                answers[t], messages = agent.resolve_break(reply, case, t)
-                traces.append({"txn": t, "answer": answers[t], "messages": messages[1:]})
-                if len(traces) % 20 == 0:
-                    print(label, len(traces), "breaks,", round(time.time() - start), "s", flush=True)
-            done[case["case_id"]] = answers
-            if number % 10 == 0:  # free runtimes can stop at any time
-                report(number)
+                      r["wrong_action_pct"], round(time.time() - start), "s",
+                      json.dumps(r["correct_pct_by_kind"], separators=(",", ":")), flush=True)
         agent.SYSTEM = original
         json.dump(traces, open(f"traces_{label}.json", "w"))
         solver = lambda case: done[case["case_id"]]
-        # "alone" scores what the model proposed, before the checker could block it.
         alone = lambda case: {t: a.get("proposed", a) for t, a in done[case["case_id"]].items()}
         out = {"first30": score(solver, cases[:30]), "first30_alone": score(alone, cases[:30])}
         if n_cases > 30:
@@ -106,7 +108,6 @@ def main(run_prompt_baseline=True):
     lm.train()
     opt = torch.optim.AdamW([p for p in lm.parameters() if p.requires_grad], lr=LR)
     scaler = torch.amp.GradScaler("cuda")
-    pad = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
     steps, start = EPOCHS * (len(rows) // BATCH), time.time()
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, LR, total_steps=steps, pct_start=0.05,
                                                 anneal_strategy="linear")
@@ -140,22 +141,82 @@ def main(run_prompt_baseline=True):
     lm.config.use_cache = True
     lm.save_pretrained("lora_adapter")
 
-    results["lora"] = evaluate("lora", 100, agent.SYSTEM)
-    cases = [generate.make_case(s, "test") for s in generate.SPLITS["test"][:100]]
+    results["lora"] = evaluate("lora", EVAL_CASES, agent.SYSTEM)
+
+    # DPO: prefer the right final decision over the tempting wrong one. The reference
+    # is the model as it left fine-tuning, so its log probabilities are computed once, first.
+    def encode_answer(prompt_ids, text):
+        target = tok(text + "<|im_end|>", add_special_tokens=False)["input_ids"]
+        return prompt_ids + target, [-100] * len(prompt_ids) + target
+
+    def log_probs(examples):
+        """Summed log probability of each answer."""
+        width = max(len(i) for i, _ in examples)
+        ids = torch.tensor([i + [pad] * (width - len(i)) for i, _ in examples], device=lm.device)
+        labels = torch.tensor([l + [-100] * (width - len(l)) for _, l in examples], device=lm.device)
+        mask = torch.tensor([[1] * len(i) + [0] * (width - len(i)) for i, _ in examples], device=lm.device)
+        with torch.autocast("cuda", dtype=torch.float16):
+            body = lm.base_model.model
+            hidden = body.model(input_ids=ids, attention_mask=mask, use_cache=False).last_hidden_state
+            wanted = labels[:, 1:] != -100
+            logits = body.lm_head(hidden[:, :-1][wanted])
+        each = -torch.nn.functional.cross_entropy(logits.float(), labels[:, 1:][wanted], reduction="none")
+        rows_of = wanted.nonzero()[:, 0]
+        return torch.zeros(len(examples), device=lm.device).index_add(0, rows_of, each)
+
+    examples = []
+    for messages, good, bad in dpo.pairs(DPO_SEEDS):
+        prompt = encode(messages)["input_ids"][0].tolist()
+        examples.append((encode_answer(prompt, good), encode_answer(prompt, bad)))
+    lm.eval()
+    with torch.no_grad():
+        reference = [(log_probs([c]).item(), log_probs([r]).item()) for c, r in examples]
+    print(len(examples), "preference pairs", flush=True)
+
+    lm.config.use_cache = False
+    lm.train()
+    for m in lm.modules():
+        if isinstance(m, torch.nn.Dropout):
+            m.p = 0.0   # the reference was computed without dropout
+    opt = torch.optim.AdamW([p for p in lm.parameters() if p.requires_grad], lr=DPO_LR)
+    start = time.time()
+    for b in range(len(examples) // DPO_BATCH):
+        picked = range(b * DPO_BATCH, (b + 1) * DPO_BATCH)
+        chosen = log_probs([examples[i][0] for i in picked])
+        rejected = log_probs([examples[i][1] for i in picked])
+        ref = torch.tensor([reference[i] for i in picked], device=lm.device)
+        margin = DPO_BETA * ((chosen - rejected) - (ref[:, 0] - ref[:, 1]))
+        loss = -torch.nn.functional.logsigmoid(margin).mean()
+        scaler.scale(loss).backward()
+        scaler.step(opt)
+        scaler.update()
+        opt.zero_grad(set_to_none=True)
+        if (b + 1) % 25 == 0:
+            print(f"dpo step {b + 1}/{len(examples) // DPO_BATCH} loss {loss.item():.4f} "
+                  f"{round(time.time() - start)}s", flush=True)
+    results["dpo_train"] = {"pairs": len(examples), "beta": DPO_BETA, "lr": DPO_LR,
+                            "minutes": round((time.time() - start) / 60, 1)}
+    print("SUMMARY dpo_train", results["dpo_train"], flush=True)
+    lm.eval()
+    lm.config.use_cache = True
+    lm.save_pretrained("dpo_adapter")
+    results["dpo"] = evaluate("dpo", EVAL_CASES, agent.SYSTEM)
+
+    cases = [generate.make_case(s, "test") for s in generate.SPLITS["test"][:EVAL_CASES]]
     results["rules"] = {"first30": score(SOLVERS["rules"], cases[:30]),
-                        "first100": score(SOLVERS["rules"], cases)}
+                        f"first{EVAL_CASES}": score(SOLVERS["rules"], cases)}
     json.dump(results, open("lora_results.json", "w"), indent=2)
     print("DONE", flush=True)
 
     keys = ["resolved_correctly_pct", "escalated_pct", "wrong_action_pct"]
-    for name in [n for n in ("better_prompt", "lora", "rules") if n in results]:
+    for name in [n for n in ("better_prompt", "lora", "dpo", "rules") if n in results]:
         for part, r in results[name].items():
             if part.startswith("first"):
                 print("SUMMARY", name, part, " ".join(f"{k.split('_pct')[0]}={r[k]}" for k in keys))
     print("SUMMARY train", results["train"])
-    for part, r in results["lora"].items():
-        if part.startswith("first"):
-            kinds = r["correct_pct_by_kind"]
-            print("KINDS", part, ", ".join(f"{k} {v}" for k, v in kinds.items()))
-    print("OUTCOMES", results["lora"]["outcomes"])
+    for name in ("lora", "dpo"):
+        for part, r in results[name].items():
+            if part.startswith("first"):
+                print("KINDS", name, part, ", ".join(f"{k} {v}" for k, v in r["correct_pct_by_kind"].items()))
+        print("OUTCOMES", name, results[name]["outcomes"])
     return results

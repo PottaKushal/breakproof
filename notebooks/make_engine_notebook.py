@@ -7,7 +7,7 @@ import base64, io, json, pathlib, sys, tarfile
 root = pathlib.Path(__file__).resolve().parent.parent
 buf = io.BytesIO()
 with tarfile.open(fileobj=buf, mode="w:gz") as tar:
-    for name in ("engine.cpp", "build.sh", "format.py", "export.py", "verify_hf.py"):
+    for name in ("engine.cpp", "constrain.h", "build.sh", "format.py", "vocab.py", "export.py", "verify_hf.py"):
         tar.add(root / "engine" / name, arcname=f"engine/{name}")
     if len(sys.argv) > 1:
         tar.add(sys.argv[1], arcname="engine/old.cpp")
