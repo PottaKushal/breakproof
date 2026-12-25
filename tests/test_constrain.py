@@ -155,6 +155,18 @@ class Generation(unittest.TestCase):
         self.assertGreater(kept, 0)
         self.assertLess(passes, plain_passes)
 
+    def test_stricter_drafting_keeps_the_same_tokens_and_drafts_less(self):
+        loose = strict = 0
+        for model in self.models:
+            for prompt in ([1, 2, 3, 1, 2, 3, 1, 2], [7, 7, 7, 7], [4, 9, 2]):
+                plain, _ = self.generate(model, prompt)
+                for match in ("1", "3"):
+                    fast, log = self.generate(model, prompt, "--speculate", "6", "--draft-match", match)
+                    self.assertEqual(fast, plain)
+                    drafted = int(re.search(r"of (\d+) drafted", log).group(1))
+                    loose, strict = (loose + drafted, strict) if match == "1" else (loose, strict + drafted)
+        self.assertLessEqual(strict, loose)
+
     def test_token_bytes_from_a_tokenizer_file(self):
         table = {b: c for c, b in vocab.byte_of_character().items()}
         entry = lambda text: "".join(table[b] for b in text.encode())

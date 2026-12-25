@@ -3,10 +3,11 @@
 // --int8 quantizes the weights; --int8-acts also quantizes each layer input (faster, less accurate).
 // --json-tools limits the output to one tool call; it needs --vocab, the bytes of every token.
 // --speculate N drafts up to N tokens by copying from earlier in the context and checks them in
-// one pass. The output is the same tokens as without it.
+// one pass. The output is the same tokens as without it. --draft-match M (1 to 3) drafts only after the
+// latest M tokens were seen before: a wrong guess still costs compute, so guessing less can be faster.
 //
 //   engine model.bin [--int8 | --int8-acts] [--threads N] [--max N] [--eos ID]... [--logits]
-//                    [--speculate N] [--vocab tokens.bin --json-tools name,name]
+//                    [--speculate N [--draft-match M]] [--vocab tokens.bin --json-tools name,name]
 //
 // Reads one prompt per line (space-separated token ids), writes one line of output:
 // the generated ids, or with --logits the logits for the last prompt position.
@@ -497,8 +498,8 @@ struct Chooser {
 
 // Guess the next tokens by finding where the latest few appeared before (prompt lookup).
 // A tool call mostly copies ids, dates and amounts from the tool results, so this often hits.
-static std::vector<int> draft_tokens(const std::vector<int>& history, int most) {
-    for (int width = 3; width >= 1; width--) {
+static std::vector<int> draft_tokens(const std::vector<int>& history, int most, int least) {
+    for (int width = 3; width >= least; width--) {
         if ((int)history.size() <= width) continue;
         for (int at = (int)history.size() - width - 1; at >= 0; at--) {
             if (!std::equal(history.end() - width, history.end(), history.begin() + at)) continue;
@@ -512,13 +513,13 @@ static std::vector<int> draft_tokens(const std::vector<int>& history, int most) 
 int main(int argc, char** argv) {
     if (argc < 2)
         die("usage: engine model.bin [--int8 | --int8-acts] [--threads N] [--max N] [--eos ID]... [--logits] "
-            "[--speculate N] [--vocab FILE --json-tools a,b]");
+            "[--speculate N [--draft-match M]] [--vocab FILE --json-tools a,b]");
     bool int8 = false, int_inputs = false, dump = false;
     int threads = std::max(1u, std::thread::hardware_concurrency()), limit = 220;
     std::vector<int> eos;
     std::vector<std::string> tools;
     std::string vocab_path;
-    int speculate = 0;
+    int speculate = 0, draft_match = 1;
     for (int i = 2; i < argc; i++) {
         std::string a = argv[i];
         auto number = [&] {
@@ -532,6 +533,7 @@ int main(int argc, char** argv) {
         else if (a == "--max") limit = number();
         else if (a == "--eos") eos.push_back(number());
         else if (a == "--speculate") speculate = std::max(0, std::min(64, number()));
+        else if (a == "--draft-match") draft_match = std::max(1, std::min(3, number()));
         else if (a == "--vocab" || a == "--json-tools") {
             if (i + 1 >= argc) die(a + " needs a value");
             if (a == "--vocab") vocab_path = argv[++i];
@@ -582,7 +584,7 @@ int main(int argc, char** argv) {
                 if ((int)made.size() == limit || (state && grammar.done())) break;
 
                 // Feed the last token, plus a draft of what may follow it.
-                std::vector<int> guess = speculate ? draft_tokens(history, speculate) : std::vector<int>();
+                std::vector<int> guess = speculate ? draft_tokens(history, speculate, draft_match) : std::vector<int>();
                 if (guess.empty()) {
                     logits = session.next(token);
                     passes++;
