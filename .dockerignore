@@ -1,0 +1,6 @@
+.git
+__pycache__
+*.pyc
+data
+engine/engine
+engine/grammar_check

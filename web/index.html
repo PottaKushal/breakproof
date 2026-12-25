@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BreakProof</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <h1>BreakProof</h1>
+  <p>Two ledgers disagree. The agent looks into it, a checker tests its answer, and you decide.
+     All data is synthetic.</p>
+  <form id="pick">
+    <label for="seed">Case</label>
+    <input id="seed" type="number" min="0" max="1000000" value="3" required>
+    <button type="submit">Load</button>
+    <span id="solver"></span>
+  </form>
+</header>
+<main>
+  <section aria-labelledby="breaks-title">
+    <h2 id="breaks-title">Open breaks</h2>
+    <ul id="breaks"></ul>
+  </section>
+  <section aria-labelledby="work-title">
+    <h2 id="work-title">Investigation</h2>
+    <p id="status" role="status">Choose a break.</p>
+    <div id="work"></div>
+  </section>
+</main>
+<script src="/app.js"></script>
+</body>
+</html>
