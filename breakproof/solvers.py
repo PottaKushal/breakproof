@@ -39,15 +39,18 @@ class EngineModel:
     standard library.
     """
 
-    def __init__(self, engine, model, vocab, tokenizer, speculate=4, max_tokens=220):
+    def __init__(self, engine, model, vocab, tokenizer, speculate=4, max_tokens=220,
+                 constrain=True, options=()):
         from transformers import AutoTokenizer  # optional dependency
         self.tok = AutoTokenizer.from_pretrained(tokenizer)
         end = self.tok.convert_tokens_to_ids("<|im_end|>")
         names = ",".join(spec["name"] for spec in SPECS)
+        grammar = ["--vocab", vocab, "--json-tools", names] if constrain else []
         self.process = subprocess.Popen(
-            [engine, model, "--vocab", vocab, "--json-tools", names, "--eos", str(end),
+            [engine, model, *grammar, *options, "--eos", str(end),
              "--max", str(max_tokens), "--speculate", str(speculate)],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+            stderr=subprocess.DEVNULL)
         self.lock = threading.Lock()
 
     def __call__(self, messages):

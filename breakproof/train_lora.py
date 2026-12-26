@@ -25,7 +25,22 @@ Steps: 1) get_break. 2) check_amount. 3) search_documents with the transaction i
 Example: {"tool": "resolve", "args": {"action": "fix", "lines": [{"date": "2026-03-04", "account": "R-CASH", "amount": 125000}]}}"""
 
 
-def main(run_prompt_baseline=True, seed=0, adapter=None):
+def quantize_like_engine(model, block=32):
+    """Round every weight matrix the way engine/engine.cpp does for --int8 (one scale per block of a
+    row), then turn it back into floats, so the effect on the task can be measured on a GPU."""
+    with torch.no_grad():
+        for p in model.parameters():
+            if p.dim() != 2:
+                continue
+            x = p.float()
+            cols = x.shape[1]
+            blocks = torch.nn.functional.pad(x, (0, -cols % block)).view(x.shape[0], -1, block)
+            top = blocks.abs().amax(-1, keepdim=True)
+            step = torch.where(top > 0, top / 127, torch.ones_like(top))
+            p.copy_((torch.round(blocks / step) * step).reshape(x.shape[0], -1)[:, :cols])
+
+
+def main(run_prompt_baseline=True, seed=0, adapter=None, int8=False):
     """Train and score. With `adapter`, only score a saved adapter folder on the same test breaks."""
     torch.manual_seed(seed)
     random.seed(seed)
@@ -84,7 +99,16 @@ def main(run_prompt_baseline=True, seed=0, adapter=None):
 
     if adapter:
         lm = PeftModel.from_pretrained(lm, adapter).eval()
-        return evaluate("adapter", EVAL_CASES, agent.SYSTEM)
+        if not int8:
+            return evaluate("adapter", EVAL_CASES, agent.SYSTEM)
+        lm = lm.merge_and_unload()
+        quantize_like_engine(lm)
+        probe = encode([{"role": "system", "content": agent.SYSTEM},
+                        {"role": "user", "content": "Resolve the break on T0001."}])["input_ids"]
+        with torch.no_grad():   # kept to check the C++ engine's int8 output against this emulation
+            logits = lm(probe.to(lm.device)).logits[0, -1].float().cpu().tolist()
+        json.dump({"ids": probe[0].tolist(), "logits": logits}, open("probe_int8.json", "w"))
+        return evaluate("int8", EVAL_CASES, agent.SYSTEM)
 
     results = {"model": NAME, "seed": seed}
     if run_prompt_baseline:

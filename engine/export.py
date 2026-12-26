@@ -41,7 +41,8 @@ def main():
     if args.tokens:
         tok = AutoTokenizer.from_pretrained(args.model)
         vocab.write(args.tokens, vocab.from_tokenizer(json.loads(tok.backend_tokenizer.to_str())))
-    model = AutoModelForCausalLM.from_pretrained(args.model, torch_dtype="auto")
+    # Merge in float32: an adapter's small changes would be rounded away in bfloat16.
+    model = AutoModelForCausalLM.from_pretrained(args.model, torch_dtype=torch.float32 if args.adapter else "auto")
     if args.adapter:
         from peft import PeftModel
         model = PeftModel.from_pretrained(model, args.adapter).merge_and_unload()
