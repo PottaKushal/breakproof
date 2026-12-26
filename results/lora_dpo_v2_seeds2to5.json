@@ -1,0 +1,78 @@
+{
+ "model": "Qwen/Qwen3-1.7B",
+ "data": "version 2, test split, first 100 cases",
+ "hardware": "Kaggle T4 x2, one seed per GPU",
+ "note": "Copied from the Kaggle log. The saved seed 2 DPO adapter was loaded again and scored 99.0 / 16.0 / 1.2, the same as at training time.",
+ "seeds": {
+  "2": {
+   "lora": {
+    "breaks": 400,
+    "resolved_correctly_pct": 99.0,
+    "escalated_pct": 16.0,
+    "wrong_action_pct": 1.2
+   },
+   "dpo": {
+    "breaks": 400,
+    "resolved_correctly_pct": 99.0,
+    "escalated_pct": 16.0,
+    "wrong_action_pct": 1.2
+   },
+   "train_minutes": 37.3,
+   "dpo_minutes": 13.6
+  },
+  "3": {
+   "lora": {
+    "breaks": 400,
+    "resolved_correctly_pct": 98.8,
+    "escalated_pct": 15.8,
+    "wrong_action_pct": 1.5
+   },
+   "dpo": {
+    "breaks": 400,
+    "resolved_correctly_pct": 97.8,
+    "escalated_pct": 17.5,
+    "wrong_action_pct": 0.9
+   },
+   "train_minutes": 39.1,
+   "dpo_minutes": 14.2
+  },
+  "4": {
+   "lora": {
+    "breaks": 400,
+    "resolved_correctly_pct": 96.8,
+    "escalated_pct": 16.0,
+    "wrong_action_pct": 3.9
+   },
+   "dpo": {
+    "breaks": 400,
+    "resolved_correctly_pct": 97.8,
+    "escalated_pct": 17.0,
+    "wrong_action_pct": 1.8
+   },
+   "train_minutes": 37.2,
+   "dpo_minutes": 13.6
+  },
+  "5": {
+   "lora": {
+    "breaks": 400,
+    "resolved_correctly_pct": 96.0,
+    "escalated_pct": 16.2,
+    "wrong_action_pct": 4.8
+   },
+   "dpo": {
+    "breaks": 400,
+    "resolved_correctly_pct": 81.0,
+    "escalated_pct": 35.0,
+    "wrong_action_pct": 0.8
+   },
+   "train_minutes": 39.4,
+   "dpo_minutes": 14.2
+  }
+ },
+ "rules": {
+  "breaks": 400,
+  "resolved_correctly_pct": 78.0,
+  "escalated_pct": 31.8,
+  "wrong_action_pct": 9.9
+ }
+}
