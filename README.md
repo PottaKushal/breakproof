@@ -65,7 +65,8 @@ installed (on Kaggle, first `pip uninstall -y torchao`, which `peft` rejects):
 
 Training writes `lora_adapter/`, `dpo_adapter/` and `lora_results.json`. The adapter from run 4 (99.0% correct,
 one of the better runs) can be downloaded from
-[Kaggle](https://www.kaggle.com/datasets/kushalpotta/breakproof-qwen3-1-7b-dpo-adapter). A repeat with the same seed will not give identical
+[Hugging Face](https://huggingface.co/PottaKushal/breakproof-qwen3-1.7b-dpo) or [Kaggle](https://www.kaggle.com/datasets/kushalpotta/breakproof-qwen3-1-7b-dpo-adapter).
+A repeat with the same seed will not give identical
 numbers, as runs 1 and 2 (seed 0) and runs 4 and 8 (seed 2) show. Scoring a saved adapter again does give the same numbers (checked on run 4).
 
 ## Version 1 results (easier data, not comparable with version 2; files in results/v1)
