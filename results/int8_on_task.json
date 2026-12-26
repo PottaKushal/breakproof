@@ -1,0 +1,50 @@
+{
+ "model": "Qwen/Qwen3-1.7B",
+ "seed": 2,
+ "machine": "Colab T4 (engine on its CPU)",
+ "note": "Copied from the printed log. The free runtime disconnected during the engine part, after 3 cases.",
+ "float_first100": {
+  "lora": {
+   "resolved_correctly_pct": 98.2,
+   "escalated_pct": 15.5,
+   "wrong_action_pct": 2.1
+  },
+  "dpo": {
+   "resolved_correctly_pct": 99.8,
+   "escalated_pct": 16.2,
+   "wrong_action_pct": 0.3
+  },
+  "rules": {
+   "resolved_correctly_pct": 78.0,
+   "escalated_pct": 31.8,
+   "wrong_action_pct": 9.9
+  }
+ },
+ "int8_emulated_first100": {
+  "cases": 100,
+  "breaks": 400,
+  "resolved_correctly_pct": 99.8,
+  "escalated_pct": 16.2,
+  "wrong_action_pct": 0.3
+ },
+ "engine_probe": {
+  "same_top_token": true,
+  "mean_logit_difference_from_emulation": 0.027
+ },
+ "engine_int8": {
+  "cases": 3,
+  "breaks": 12,
+  "same_decision_as_float": 12,
+  "int8": {
+   "resolved_correctly_pct": 100.0,
+   "escalated_pct": 16.7,
+   "wrong_action_pct": 0.0
+  },
+  "float": {
+   "resolved_correctly_pct": 100.0,
+   "escalated_pct": 16.7,
+   "wrong_action_pct": 0.0
+  },
+  "seconds": 2288
+ }
+}
